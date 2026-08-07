@@ -88,12 +88,17 @@ func (s *Server) handleClientState(c *ServerClient, payload interface{}) {
 			log.Printf("Client %s state: %s (vol: %d, muted: %v)", c.name, stateMsg.Player.State, stateMsg.Player.Volume, stateMsg.Player.Muted)
 		}
 
-		s.defaultGroup.publish(ClientStateChangedEvent{
+		group := s.defaultGroup
+		if runtime := s.runtimeForClient(c); runtime != nil {
+			group = runtime.group
+		}
+		group.publish(ClientStateChangedEvent{
 			Client: c,
 			State:  stateMsg.Player.State,
 			Volume: stateMsg.Player.Volume,
 			Muted:  stateMsg.Player.Muted,
 		})
+		s.multiroom.clientStateChanged(c)
 	}
 }
 
@@ -112,7 +117,11 @@ func (s *Server) handleClientCommand(c *ServerClient, payload interface{}) {
 	}
 
 	for roleFamily, roleData := range rolePayloads {
-		if err := s.defaultGroup.RouteMessage(c, roleFamily, roleData); err != nil {
+		group := s.defaultGroup
+		if runtime := s.runtimeForClient(c); runtime != nil {
+			group = runtime.group
+		}
+		if err := group.RouteMessage(c, roleFamily, roleData); err != nil {
 			if s.config.Debug {
 				log.Printf("client/command routing error for role %s: %v", roleFamily, err)
 			}

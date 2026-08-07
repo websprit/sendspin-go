@@ -24,6 +24,7 @@ type Config struct {
 	ServiceName string
 	Port        int
 	ServerMode  bool // If true, advertise as _sendspin-server._tcp, otherwise _sendspin._tcp
+	TXT         []string
 }
 
 type Manager struct {
@@ -35,9 +36,14 @@ type Manager struct {
 }
 
 type ServerInfo struct {
-	Name string
-	Host string
-	Port int
+	Name       string
+	Host       string
+	Port       int
+	Path       string
+	APIPath    string
+	APIVersion string
+	ServerID   string
+	Auth       string
 }
 
 // ClientInfo describes a discovered client (player) advertised via
@@ -112,7 +118,7 @@ func (m *Manager) Advertise() error {
 		"",
 		m.config.Port,
 		ips,
-		[]string{"path=/sendspin"},
+		advertisementTXT(m.config),
 	)
 	if err != nil {
 		return fmt.Errorf("failed to create service: %w", err)
@@ -161,11 +167,13 @@ func (m *Manager) browseLoop() {
 					continue
 				}
 
-				server := &ServerInfo{
-					Name: entry.Name,
-					Host: entry.AddrV4.String(),
-					Port: entry.Port,
+				txt := parseTXT(entry.InfoFields)
+				path := txt["path"]
+				if path == "" {
+					path = "/sendspin"
 				}
+				server := &ServerInfo{Name: entry.Name, Host: entry.AddrV4.String(), Port: entry.Port,
+					Path: path, APIPath: txt["api"], APIVersion: txt["api_version"], ServerID: txt["server_id"], Auth: txt["auth"]}
 
 				log.Printf("Discovered server: %s at %s:%d", server.Name, server.Host, server.Port)
 
@@ -188,6 +196,12 @@ func (m *Manager) browseLoop() {
 		mdns.Query(params)
 		close(entries)
 	}
+}
+
+func advertisementTXT(config Config) []string {
+	fields := []string{"path=/sendspin"}
+	fields = append(fields, config.TXT...)
+	return fields
 }
 
 func (m *Manager) Servers() <-chan *ServerInfo {

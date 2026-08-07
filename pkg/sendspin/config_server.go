@@ -25,6 +25,8 @@ type ServerConfigFile struct {
 	Audio           string `yaml:"audio,omitempty"`
 	DiscoverClients *bool  `yaml:"discover_clients,omitempty"`
 	Daemon          *bool  `yaml:"daemon,omitempty"`
+	ControlToken    string `yaml:"control_token,omitempty"`
+	MultiroomState  string `yaml:"multiroom_state,omitempty"`
 }
 
 // LoadServerConfig searches for a server.yaml and returns its parsed contents
@@ -104,6 +106,12 @@ func (c *ServerConfigFile) AsStringMap() map[string]string {
 	}
 	if c.Daemon != nil {
 		m["daemon"] = strconv.FormatBool(*c.Daemon)
+	}
+	if c.ControlToken != "" {
+		m["control-token"] = c.ControlToken
+	}
+	if c.MultiroomState != "" {
+		m["multiroom-state"] = c.MultiroomState
 	}
 	return m
 }

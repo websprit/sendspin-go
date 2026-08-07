@@ -28,10 +28,11 @@ type PlayerRoleConfig struct {
 
 // PlayerGroupRole handles the "player" role family. On client join it
 // negotiates a codec, creates any needed encoder/resampler, and sends
-// stream/start. The audio chunk pipeline (generateAndSendChunk) stays
-// on Server — this role only handles the per-client setup.
+// stream/start. GroupRuntime owns audio chunk generation; this role only
+// handles per-client setup.
 type PlayerGroupRole struct {
-	config PlayerRoleConfig
+	config  PlayerRoleConfig
+	groupID string
 }
 
 // NewPlayerRole creates a PlayerGroupRole with the given config.
@@ -39,12 +40,18 @@ func NewPlayerRole(config PlayerRoleConfig) *PlayerGroupRole {
 	return &PlayerGroupRole{config: config}
 }
 
+func (r *PlayerGroupRole) attachToGroup(group *Group) { r.groupID = group.ID() }
+
 func (r *PlayerGroupRole) Role() string { return "player" }
 
 // OnClientJoin negotiates a codec, creates encoder/resampler if needed,
 // and sends stream/start to clients advertising the player role.
 func (r *PlayerGroupRole) OnClientJoin(c *ServerClient) {
 	if !c.HasRole("player") {
+		return
+	}
+	assignedGroup, assignedGeneration := c.groupAssignment()
+	if r.groupID != "" && assignedGroup != r.groupID {
 		return
 	}
 
@@ -98,16 +105,6 @@ func (r *PlayerGroupRole) OnClientJoin(c *ServerClient) {
 		bufferCapacity = c.capabilities.BufferCapacity
 	}
 
-	c.mu.Lock()
-	c.codec = codec
-	c.opusEncoder = opusEncoder
-	c.flacEncoder = flacEncoder
-	c.resampler = resampler
-	c.bufferTracker = NewBufferTracker(bufferCapacity)
-	c.mu.Unlock()
-
-	log.Printf("Added client %s with codec %s", c.Name(), codec)
-
 	streamSampleRate := r.config.SampleRate
 	streamBitDepth := r.config.BitDepth
 	if codec == "opus" {
@@ -130,7 +127,27 @@ func (r *PlayerGroupRole) OnClientJoin(c *ServerClient) {
 		},
 	}
 
-	if err := c.Send("stream/start", streamStart); err != nil {
+	c.mu.Lock()
+	if (r.groupID != "" && c.groupID != r.groupID) || c.groupGeneration != assignedGeneration {
+		c.mu.Unlock()
+		if opusEncoder != nil {
+			opusEncoder.Close()
+		}
+		if flacEncoder != nil {
+			flacEncoder.Close()
+		}
+		return
+	}
+	c.codec = codec
+	c.opusEncoder = opusEncoder
+	c.flacEncoder = flacEncoder
+	c.resampler = resampler
+	c.bufferTracker = NewBufferTracker(bufferCapacity)
+	err := c.Send("stream/start", streamStart)
+	c.mu.Unlock()
+
+	log.Printf("Added client %s with codec %s", c.Name(), codec)
+	if err != nil {
 		log.Printf("Error sending stream/start to %s: %v", c.Name(), err)
 	}
 }

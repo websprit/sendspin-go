@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"io"
@@ -27,6 +28,8 @@ var (
 	discoverClients = flag.Bool("discover-clients", false, "Enable server-initiated discovery: browse _sendspin._tcp and dial out to clients")
 	daemon          = flag.Bool("daemon", false, "Daemon mode: log to stdout only (journalctl-friendly), no TUI, no log file")
 	configPath      = flag.String("config", "", "Path to server.yaml config file. Default search: $SENDSPIN_SERVER_CONFIG, ~/.config/sendspin/server.yaml, /etc/sendspin/server.yaml.")
+	controlToken    = flag.String("control-token", "", "Bearer token required by /api/v1 (empty allows trusted-LAN access)")
+	multiroomState  = flag.String("multiroom-state", "", "Path to persistent multiroom JSON state (empty is memory-only)")
 )
 
 func main() {
@@ -101,6 +104,15 @@ func main() {
 		EnableMDNS:      !*noMDNS,
 		Debug:           *debug,
 		DiscoverClients: *discoverClients,
+		SourceSpec:      sendspin.SourceSpec{URI: *audioFile},
+		SourceFactory: func(_ context.Context, spec sendspin.SourceSpec) (sendspin.AudioSource, error) {
+			if spec.URI == "" {
+				return sendspin.NewTestTone(sendspin.DefaultSampleRate, sendspin.DefaultChannels), nil
+			}
+			return server.NewAudioSource(spec.URI)
+		},
+		ControlToken:   *controlToken,
+		MultiroomStore: multiroomStore(*multiroomState),
 	})
 	if err != nil {
 		log.Fatalf("Failed to create server: %v", err)
@@ -176,6 +188,13 @@ func main() {
 	}
 
 	log.Printf("Server stopped")
+}
+
+func multiroomStore(path string) sendspin.MultiroomStore {
+	if path == "" {
+		return nil
+	}
+	return sendspin.NewJSONMultiroomStore(path)
 }
 
 func updateTUI(tui *server.ServerTUI, srv *sendspin.Server, source sendspin.AudioSource, serverName string, port int) {

@@ -9,6 +9,16 @@ import (
 	"github.com/hashicorp/mdns"
 )
 
+func TestAdvertisementTXTIncludesControlPlaneFields(t *testing.T) {
+	fields := advertisementTXT(Config{TXT: []string{
+		"api=/api/v1", "api_version=1", "server_id=server-1", "auth=bearer",
+	}})
+	txt := parseTXT(fields)
+	if txt["path"] != "/sendspin" || txt["api"] != "/api/v1" || txt["api_version"] != "1" || txt["server_id"] != "server-1" || txt["auth"] != "bearer" {
+		t.Fatalf("TXT fields = %#v", txt)
+	}
+}
+
 func TestNewManager(t *testing.T) {
 	config := Config{
 		ServiceName: "Test Player",

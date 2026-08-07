@@ -79,9 +79,9 @@ type GroupPlaybackStateChangedEvent struct {
 
 func (GroupPlaybackStateChangedEvent) isGroupEvent() {}
 
-// Group owns the event bus and the set of clients currently attached to
-// a playback group. For M2 there is exactly one Group per Server,
-// auto-created in NewServer. Multi-group support is a post-#61 concern.
+// Group owns the event bus and the set of clients currently attached to one
+// playback group. A Server always creates a default group and may create more
+// through its Multiroom coordinator.
 //
 // Event ordering: events originating from a single source (e.g., all
 // events from one client's read loop) are delivered to each subscriber
@@ -107,7 +107,7 @@ type Group struct {
 }
 
 // NewGroup constructs a Group with the given identifier. The ID is
-// typically the server's UUID for the implicit default group.
+// typically the server's UUID for a fresh server's default group.
 func NewGroup(id string) *Group {
 	return &Group{
 		id:            id,
@@ -119,6 +119,13 @@ func NewGroup(id string) *Group {
 
 // ID returns the group identifier.
 func (g *Group) ID() string { return g.id }
+
+// PlaybackState returns the group's current playback state.
+func (g *Group) PlaybackState() string {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.playbackState
+}
 
 // Subscribe registers a new listener and returns the event channel plus
 // an unsubscribe function. Each Subscribe call gets its own buffered

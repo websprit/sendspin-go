@@ -39,124 +39,14 @@ func (s *Server) generateAndSendChunk() {
 	// aiosendspin#217 (500ms cliff after ~17 minutes at 44.1k/25ms). See also
 	// issue #91 for converting the linear resampler to integer-rational math.
 	currentTime := s.getClockMicros()
-	playbackTime := currentTime + (BufferAheadMs * 1000)
-
-	chunkSamples := (s.audioSource.SampleRate() * ChunkDurationMs) / 1000
-	totalSamples := chunkSamples * s.audioSource.Channels()
-
-	samples := make([]int32, totalSamples)
-	n, err := s.audioSource.Read(samples)
-	if err != nil {
-		s.consecutiveReadErrs++
-		// Log every error for the first few, then throttle
-		if s.consecutiveReadErrs <= 3 || s.consecutiveReadErrs%50 == 0 {
-			log.Printf("Error reading audio source (%d consecutive): %v", s.consecutiveReadErrs, err)
-		}
-		// After 1 second of failures (50 ticks at 20ms), notify clients
-		if s.consecutiveReadErrs == 50 {
-			log.Printf("Audio source failed for 1s, sending stream/end to all clients")
-			s.notifyStreamEnd()
-		}
-		return
+	s.runtimesMu.RLock()
+	runtimes := make([]*groupRuntime, 0, len(s.runtimes))
+	for _, runtime := range s.runtimes {
+		runtimes = append(runtimes, runtime)
 	}
-	s.consecutiveReadErrs = 0
-
-	s.clientsMu.RLock()
-	defer s.clientsMu.RUnlock()
-
-	for _, c := range s.clients {
-		var audioData []byte
-		var encodeErr error
-
-		c.mu.RLock()
-		codec := c.codec
-		opusEncoder := c.opusEncoder
-		flacEncoder := c.flacEncoder
-		resampler := c.resampler
-		tracker := c.bufferTracker
-		c.mu.RUnlock()
-
-		switch codec {
-		case "opus":
-			if opusEncoder != nil {
-				samplesToEncode := samples[:n]
-
-				// Resample when source rate != 48kHz (Opus is locked to 48kHz)
-				if resampler != nil {
-					outputSamples := resampler.OutputSamplesNeeded(len(samplesToEncode))
-					resampled := make([]int32, outputSamples)
-					samplesWritten := resampler.Resample(samplesToEncode, resampled)
-					samplesToEncode = resampled[:samplesWritten]
-				}
-
-				samples16 := convertToInt16(samplesToEncode)
-				audioData, encodeErr = opusEncoder.Encode(samples16)
-				if encodeErr != nil {
-					log.Printf("Opus encode error for %s: %v", c.name, encodeErr)
-					continue
-				}
-			} else {
-				continue
-			}
-		case "flac":
-			if flacEncoder != nil {
-				audioData, encodeErr = flacEncoder.Encode(samples[:n])
-				if encodeErr != nil {
-					log.Printf("FLAC encode error for %s: %v", c.name, encodeErr)
-					continue
-				}
-			} else {
-				continue
-			}
-		case "pcm":
-			audioData = encodePCM(samples[:n])
-		default:
-			audioData = encodePCM(samples[:n])
-		}
-
-		chunk := CreateAudioChunk(playbackTime, audioData)
-
-		if tracker != nil {
-			chunkDurationUs := int64(ChunkDurationMs) * 1000
-			tracker.PruneConsumed(currentTime)
-			if !tracker.CanSend(len(chunk), chunkDurationUs) {
-				if s.config.Debug {
-					log.Printf("Buffer full for %s, skipping chunk (%d bytes buffered)",
-						c.name, tracker.BufferedBytes())
-				}
-				continue
-			}
-		}
-
-		if err := c.SendBinary(chunk); err != nil {
-			if s.config.Debug {
-				log.Printf("Error sending audio to %s: %v", c.name, err)
-			}
-			continue
-		}
-
-		if tracker != nil {
-			chunkDurationUs := int64(ChunkDurationMs) * 1000
-			chunkEndTimeUs := playbackTime + chunkDurationUs
-			tracker.Register(chunkEndTimeUs, len(chunk), chunkDurationUs)
-		}
-	}
-}
-
-func (s *Server) notifyStreamEnd() {
-	streamEnd := protocol.StreamEnd{
-		Roles: []string{"player"},
-	}
-
-	s.clientsMu.RLock()
-	defer s.clientsMu.RUnlock()
-
-	for _, c := range s.clients {
-		if c.HasRole("player") {
-			if err := c.Send("stream/end", streamEnd); err != nil {
-				log.Printf("Error sending stream/end to %s: %v", c.name, err)
-			}
-		}
+	s.runtimesMu.RUnlock()
+	for _, runtime := range runtimes {
+		runtime.streamAt(currentTime, s.config.Debug)
 	}
 }
 

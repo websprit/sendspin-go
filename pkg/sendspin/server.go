@@ -14,7 +14,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Sendspin/sendspin-go/pkg/audio/encode"
 	"github.com/Sendspin/sendspin-go/pkg/discovery"
 	"github.com/Sendspin/sendspin-go/pkg/protocol"
 	"github.com/google/uuid"
@@ -29,6 +28,14 @@ type ServerConfig struct {
 
 	// Audio source to stream (required)
 	Source AudioSource
+	// SourceSpec describes Source in control-plane snapshots.
+	SourceSpec SourceSpec
+	// SourceFactory opens sources for additional groups and source changes.
+	SourceFactory SourceFactory
+	// ControlToken protects /api/v1 when non-empty; /sendspin is unaffected.
+	ControlToken string
+	// MultiroomStore persists desired groups and offline speaker assignments.
+	MultiroomStore MultiroomStore
 
 	// EnableMDNS enables mDNS service advertisement (default: true)
 	EnableMDNS bool
@@ -57,14 +64,16 @@ type Server struct {
 	mux        *http.ServeMux
 	boundAddr  atomic.Pointer[net.TCPAddr]
 
-	clients      map[string]*ServerClient
-	clientsMu    sync.RWMutex
-	defaultGroup *Group
+	clients        map[string]*ServerClient
+	clientsMu      sync.RWMutex
+	defaultGroup   *Group
+	defaultRuntime *groupRuntime
+	runtimesMu     sync.RWMutex
+	runtimes       map[string]*groupRuntime
+	topologyMu     sync.RWMutex
+	multiroom      *serverMultiroomCoordinator
 
 	clockStart time.Time // monotonic microseconds origin
-
-	audioSource         AudioSource
-	consecutiveReadErrs int
 
 	mdnsManager *discovery.Manager
 
@@ -79,12 +88,13 @@ type Server struct {
 }
 
 type ClientInfo struct {
-	ID     string
-	Name   string
-	State  string
-	Volume int
-	Muted  bool
-	Codec  string
+	ID      string
+	Name    string
+	GroupID string
+	State   string
+	Volume  int
+	Muted   bool
+	Codec   string
 }
 
 func NewServer(config ServerConfig) (*Server, error) {
@@ -107,10 +117,9 @@ func NewServer(config ServerConfig) (*Server, error) {
 	mux := http.NewServeMux()
 
 	s := &Server{
-		config:      config,
-		serverID:    uuid.New().String(),
-		mux:         mux,
-		audioSource: config.Source,
+		config:   config,
+		serverID: uuid.New().String(),
+		mux:      mux,
 		upgrader: websocket.Upgrader{
 			CheckOrigin: func(r *http.Request) bool {
 				// TODO: For production, implement proper origin validation.
@@ -119,30 +128,55 @@ func NewServer(config ServerConfig) (*Server, error) {
 			},
 		},
 		clients:    make(map[string]*ServerClient),
+		runtimes:   make(map[string]*groupRuntime),
 		clockStart: time.Now(),
 		stopChan:   make(chan struct{}),
 	}
 
-	s.defaultGroup = NewGroup(s.serverID)
-
-	s.defaultGroup.RegisterRole(NewMetadataRole(MetadataConfig{
-		GetMetadata: func() (string, string, string) {
-			return s.audioSource.Metadata()
-		},
-		ClockMicros: s.getClockMicros,
-	}))
-
-	s.defaultGroup.RegisterRole(NewPlayerRole(PlayerRoleConfig{
-		SampleRate: s.audioSource.SampleRate(),
-		Channels:   s.audioSource.Channels(),
-		BitDepth:   DefaultBitDepth,
-		NewEncoder: func(sampleRate, channels, chunkSamples int) (*encode.OpusEncoder, error) {
-			return encode.NewOpusEncoder(sampleRate, channels, chunkSamples)
-		},
-		NewFLACEncoder: func(sampleRate, channels, bitDepth, blockSize int) (*encode.FLACEncoder, error) {
-			return encode.NewFLACEncoder(sampleRate, channels, bitDepth, blockSize)
-		},
-	}))
+	state := NewMultiroomCoordinator(MultiroomConfig{
+		DefaultGroupID: s.serverID, DefaultGroupName: "Default",
+	}).(*multiroomCoordinator)
+	state.groups[s.serverID] = multiroomGroupState{ID: s.serverID, Name: "Default", Source: config.SourceSpec, PlaybackState: "playing", Members: make(map[string]struct{})}
+	if config.MultiroomStore != nil {
+		stored, err := config.MultiroomStore.Load(context.Background())
+		if err != nil {
+			return nil, fmt.Errorf("load multiroom state: %w", err)
+		}
+		if len(stored.Groups) != 0 {
+			if err := state.restoreSnapshot(stored); err != nil {
+				return nil, fmt.Errorf("restore multiroom state: %w", err)
+			}
+		}
+	}
+	for id, groupSpec := range state.snapshotLocked().Groups {
+		var source AudioSource
+		if id == state.defaultGroupID {
+			source = config.Source
+			if groupSpec.Source != (SourceSpec{}) && groupSpec.Source != config.SourceSpec && config.SourceFactory != nil {
+				persistedSource, err := config.SourceFactory(context.Background(), groupSpec.Source)
+				if err != nil {
+					return nil, fmt.Errorf("restore default group source: %w", err)
+				}
+				_ = source.Close()
+				source = persistedSource
+			}
+		} else {
+			if config.SourceFactory == nil {
+				return nil, fmt.Errorf("restore group %q: %w", id, ErrSourceFactoryUnavailable)
+			}
+			var err error
+			source, err = config.SourceFactory(context.Background(), groupSpec.Source)
+			if err != nil {
+				return nil, fmt.Errorf("restore group %q source: %w", id, err)
+			}
+		}
+		runtime := newGroupRuntime(id, groupSpec.Name, groupSpec.Source, source, s.getClockMicros)
+		runtime.group.SetPlaybackState(groupSpec.PlaybackState)
+		s.runtimes[id] = runtime
+	}
+	s.defaultRuntime = s.runtimes[state.defaultGroupID]
+	s.defaultGroup = s.defaultRuntime.group
+	s.multiroom = &serverMultiroomCoordinator{server: s, state: state, sourceFactory: config.SourceFactory, store: config.MultiroomStore}
 
 	return s, nil
 }
@@ -150,15 +184,20 @@ func NewServer(config ServerConfig) (*Server, error) {
 func (s *Server) Start() error {
 	log.Printf("Server starting: %s (ID: %s)", s.config.Name, s.serverID)
 	log.Printf("Audio source: %dHz/%dbit/%dch",
-		s.audioSource.SampleRate(),
+		s.defaultRuntime.source.SampleRate(),
 		DefaultBitDepth,
-		s.audioSource.Channels())
+		s.defaultRuntime.source.Channels())
 
 	if s.config.EnableMDNS {
+		authMode := "none"
+		if s.config.ControlToken != "" {
+			authMode = "bearer"
+		}
 		s.mdnsManager = discovery.NewManager(discovery.Config{
 			ServiceName: s.config.Name,
 			Port:        s.config.Port,
 			ServerMode:  true,
+			TXT:         []string{"api=/api/v1", "api_version=1", "server_id=" + s.serverID, "auth=" + authMode},
 		})
 
 		if err := s.mdnsManager.Advertise(); err != nil {
@@ -199,6 +238,7 @@ func (s *Server) Start() error {
 	}
 
 	s.mux.HandleFunc("/sendspin", s.handleWebSocket)
+	registerControlAPI(s.mux, s.multiroom, s.config.ControlToken)
 
 	s.wg.Add(1)
 	go func() {
@@ -256,13 +296,14 @@ func (s *Server) Start() error {
 		log.Printf("HTTP server shutdown error: %v", err)
 	}
 
-	if err := s.audioSource.Close(); err != nil {
-		log.Printf("Error closing audio source: %v", err)
+	s.runtimesMu.Lock()
+	for id, runtime := range s.runtimes {
+		if err := runtime.Close(); err != nil {
+			log.Printf("Error closing audio source for group %s: %v", id, err)
+		}
 	}
-
-	if s.defaultGroup != nil {
-		s.defaultGroup.Close()
-	}
+	clear(s.runtimes)
+	s.runtimesMu.Unlock()
 
 	s.wg.Wait()
 	log.Printf("Server stopped cleanly")
@@ -281,12 +322,14 @@ func (s *Server) getClockMicros() int64 {
 	return time.Since(s.clockStart).Microseconds()
 }
 
-// Group returns the server's default playback group. For M2 there is
-// exactly one implicit group per Server; the accessor exists so future
-// GroupRole implementations (M3) can subscribe to its event bus.
+// Group returns the default playback group for backward compatibility.
+// Multi-group callers should use Multiroom instead.
 func (s *Server) Group() *Group {
 	return s.defaultGroup
 }
+
+// Multiroom returns the server's topology and group control surface.
+func (s *Server) Multiroom() MultiroomCoordinator { return s.multiroom }
 
 // Addr returns the network address the server is listening on, or nil if
 // Start has not yet bound a listener. Useful in tests that configure
@@ -306,12 +349,13 @@ func (s *Server) Clients() []ClientInfo {
 	clients := make([]ClientInfo, 0, len(s.clients))
 	for _, c := range s.clients {
 		clients = append(clients, ClientInfo{
-			ID:     c.ID(),
-			Name:   c.Name(),
-			State:  c.State(),
-			Volume: c.Volume(),
-			Muted:  c.Muted(),
-			Codec:  c.Codec(),
+			ID:      c.ID(),
+			Name:    c.Name(),
+			GroupID: c.GroupID(),
+			State:   c.State(),
+			Volume:  c.Volume(),
+			Muted:   c.Muted(),
+			Codec:   c.Codec(),
 		})
 	}
 
@@ -437,7 +481,9 @@ func (s *Server) handleConnection(conn *websocket.Conn) (retry bool) {
 	// 2. The writer goroutine is running to deliver group/update
 	//    (from addClient) and role-dispatched messages (stream/start,
 	//    server/state) via sendChan.
-	s.defaultGroup.addClient(c)
+	runtime := s.multiroom.connectClient(c)
+	transitionClientGroup(c, runtime.group.ID(), false)
+	runtime.group.addClient(c)
 
 	for {
 		_, data, err := conn.ReadMessage()
@@ -495,25 +541,20 @@ func (s *Server) clientWriter(c *ServerClient) {
 }
 
 func (s *Server) removeClient(c *ServerClient) {
-	c.mu.Lock()
-	if c.opusEncoder != nil {
-		c.opusEncoder.Close()
-		c.opusEncoder = nil
-	}
-	if c.flacEncoder != nil {
-		c.flacEncoder.Close()
-		c.flacEncoder = nil
-	}
-	c.resampler = nil
-	c.mu.Unlock()
-
 	s.clientsMu.Lock()
 	delete(s.clients, c.id)
 	s.clientsMu.Unlock()
-
-	s.defaultGroup.removeClient(c)
+	s.multiroom.disconnectClient(c)
+	resetClientStream(c)
 
 	close(c.done)
+}
+
+func (s *Server) runtimeForClient(c *ServerClient) *groupRuntime {
+	groupID := c.GroupID()
+	s.runtimesMu.RLock()
+	defer s.runtimesMu.RUnlock()
+	return s.runtimes[groupID]
 }
 
 // activateRoles filters a client's advertised role list down to the roles

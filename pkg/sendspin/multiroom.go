@@ -1,0 +1,628 @@
+// ABOUTME: Multiroom topology coordinator for Android/server control surfaces
+// ABOUTME: Serializes group membership, revisioning, idempotency, and events
+package sendspin
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"reflect"
+	"sort"
+	"strings"
+	"sync"
+)
+
+var (
+	ErrMultiroomInvalidCommand   = errors.New("multiroom invalid command")
+	ErrMultiroomNotFound         = errors.New("multiroom not found")
+	ErrMultiroomAlreadyExists    = errors.New("multiroom already exists")
+	ErrMultiroomRevisionConflict = errors.New("multiroom revision conflict")
+)
+
+type MultiroomCommandType string
+
+const (
+	MultiroomCommandCreateGroup     MultiroomCommandType = "group.create"
+	MultiroomCommandUpdateGroup     MultiroomCommandType = "group.update"
+	MultiroomCommandDeleteGroup     MultiroomCommandType = "group.delete"
+	MultiroomCommandReplaceMembers  MultiroomCommandType = "members.replace"
+	MultiroomCommandReplaceTopology MultiroomCommandType = "topology.replace"
+)
+
+type MultiroomEventType string
+
+const (
+	MultiroomEventGroupCreated    MultiroomEventType = "group.created"
+	MultiroomEventGroupUpdated    MultiroomEventType = "group.updated"
+	MultiroomEventGroupDeleted    MultiroomEventType = "group.deleted"
+	MultiroomEventTopologyChanged MultiroomEventType = "topology.changed"
+	MultiroomEventSpeakerUpdated  MultiroomEventType = "speaker.updated"
+)
+
+type MultiroomCoordinator interface {
+	Snapshot(context.Context) (MultiroomSnapshot, error)
+	Apply(context.Context, MultiroomCommand) (MultiroomResult, error)
+	Subscribe(context.Context, uint64) (<-chan MultiroomEvent, error)
+}
+
+type MultiroomConfig struct {
+	DefaultGroupID   string
+	DefaultGroupName string
+	HistoryLimit     int
+}
+
+type SourceSpec struct {
+	Kind string `json:"kind,omitempty"`
+	URI  string `json:"uri,omitempty"`
+}
+
+type MultiroomGroupSpec struct {
+	ID            string     `json:"id,omitempty"`
+	Name          string     `json:"name,omitempty"`
+	Source        SourceSpec `json:"source,omitempty"`
+	PlaybackState string     `json:"playback_state,omitempty"`
+	Members       []string   `json:"members,omitempty"`
+}
+
+type MultiroomSpeakerSnapshot struct {
+	ID      string `json:"id"`
+	GroupID string `json:"group_id"`
+	Name    string `json:"name,omitempty"`
+	Online  bool   `json:"online"`
+	State   string `json:"state,omitempty"`
+	Volume  int    `json:"volume"`
+	Muted   bool   `json:"muted"`
+	Codec   string `json:"codec,omitempty"`
+}
+
+type MultiroomGroupSnapshot struct {
+	ID            string     `json:"id"`
+	Name          string     `json:"name"`
+	Source        SourceSpec `json:"source,omitempty"`
+	PlaybackState string     `json:"playback_state"`
+	Members       []string   `json:"members"`
+}
+
+type MultiroomSnapshot struct {
+	Revision       uint64                              `json:"revision"`
+	DefaultGroupID string                              `json:"default_group_id"`
+	Groups         map[string]MultiroomGroupSnapshot   `json:"groups"`
+	Speakers       map[string]MultiroomSpeakerSnapshot `json:"speakers"`
+}
+
+type MultiroomCommand struct {
+	Type             MultiroomCommandType `json:"type"`
+	ExpectedRevision *uint64              `json:"expected_revision,omitempty"`
+	IdempotencyKey   string               `json:"idempotency_key,omitempty"`
+	GroupID          string               `json:"group_id,omitempty"`
+	Group            MultiroomGroupSpec   `json:"group,omitempty"`
+	Members          []string             `json:"members,omitempty"`
+	Topology         map[string][]string  `json:"topology,omitempty"`
+}
+
+type MultiroomResult struct {
+	Revision         uint64            `json:"revision"`
+	Event            MultiroomEvent    `json:"event"`
+	Snapshot         MultiroomSnapshot `json:"snapshot"`
+	IdempotentReplay bool              `json:"-"`
+}
+
+type MultiroomEvent struct {
+	Revision uint64             `json:"revision"`
+	Type     MultiroomEventType `json:"type"`
+	GroupID  string             `json:"group_id,omitempty"`
+	Speaker  string             `json:"speaker_id,omitempty"`
+	Snapshot MultiroomSnapshot  `json:"snapshot"`
+}
+
+type multiroomCoordinator struct {
+	mu sync.Mutex
+
+	revision       uint64
+	defaultGroupID string
+	groups         map[string]multiroomGroupState
+	speakers       map[string]MultiroomSpeakerSnapshot
+
+	history          []MultiroomEvent
+	historyLimit     int
+	idempotency      map[string]multiroomIdempotencyRecord
+	idempotencyOrder []string
+
+	subs   map[int]chan MultiroomEvent
+	nextID int
+}
+
+type multiroomGroupState struct {
+	ID            string
+	Name          string
+	Source        SourceSpec
+	PlaybackState string
+	Members       map[string]struct{}
+}
+
+type multiroomIdempotencyRecord struct {
+	command MultiroomCommand
+	result  MultiroomResult
+}
+
+func NewMultiroomCoordinator(config MultiroomConfig) MultiroomCoordinator {
+	defaultID := strings.TrimSpace(config.DefaultGroupID)
+	if defaultID == "" {
+		defaultID = "default"
+	}
+	defaultName := strings.TrimSpace(config.DefaultGroupName)
+	if defaultName == "" {
+		defaultName = "Default"
+	}
+	historyLimit := config.HistoryLimit
+	if historyLimit <= 0 {
+		historyLimit = 256
+	}
+
+	return &multiroomCoordinator{
+		defaultGroupID: defaultID,
+		groups: map[string]multiroomGroupState{
+			defaultID: {
+				ID:            defaultID,
+				Name:          defaultName,
+				PlaybackState: "playing",
+				Members:       make(map[string]struct{}),
+			},
+		},
+		speakers:     make(map[string]MultiroomSpeakerSnapshot),
+		historyLimit: historyLimit,
+		idempotency:  make(map[string]multiroomIdempotencyRecord),
+		subs:         make(map[int]chan MultiroomEvent),
+	}
+}
+
+func (c *multiroomCoordinator) Snapshot(ctx context.Context) (MultiroomSnapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return MultiroomSnapshot{}, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.snapshotLocked(), nil
+}
+
+func (c *multiroomCoordinator) Apply(ctx context.Context, cmd MultiroomCommand) (MultiroomResult, error) {
+	if err := ctx.Err(); err != nil {
+		return MultiroomResult{}, err
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	key := strings.TrimSpace(cmd.IdempotencyKey)
+	if key != "" {
+		if record, ok := c.idempotency[key]; ok {
+			if !sameIdempotentCommand(record.command, cmd) {
+				return MultiroomResult{}, fmt.Errorf("%w: idempotency key %q was already used for another command", ErrMultiroomInvalidCommand, key)
+			}
+			result := record.result
+			result.IdempotentReplay = true
+			return result, nil
+		}
+	}
+
+	if cmd.ExpectedRevision != nil && *cmd.ExpectedRevision != c.revision {
+		return MultiroomResult{}, fmt.Errorf("%w: expected %d, current %d", ErrMultiroomRevisionConflict, *cmd.ExpectedRevision, c.revision)
+	}
+
+	eventType, groupID, err := c.applyLocked(cmd)
+	if err != nil {
+		return MultiroomResult{}, err
+	}
+
+	c.revision++
+	event := MultiroomEvent{
+		Revision: c.revision,
+		Type:     eventType,
+		GroupID:  groupID,
+		Snapshot: c.snapshotLocked(),
+	}
+	c.appendHistoryLocked(event)
+	c.publishLocked(event)
+
+	result := MultiroomResult{
+		Revision: c.revision,
+		Event:    event,
+		Snapshot: event.Snapshot,
+	}
+	if key != "" {
+		c.idempotency[key] = multiroomIdempotencyRecord{command: cmd, result: result}
+		c.idempotencyOrder = append(c.idempotencyOrder, key)
+		if len(c.idempotencyOrder) > c.historyLimit {
+			oldest := c.idempotencyOrder[0]
+			c.idempotencyOrder = c.idempotencyOrder[1:]
+			delete(c.idempotency, oldest)
+		}
+	}
+	return result, nil
+}
+
+func (c *multiroomCoordinator) Subscribe(ctx context.Context, afterRevision uint64) (<-chan MultiroomEvent, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	c.mu.Lock()
+	id := c.nextID
+	c.nextID++
+
+	replay := make([]MultiroomEvent, 0)
+	for _, evt := range c.history {
+		if evt.Revision > afterRevision {
+			replay = append(replay, evt)
+		}
+	}
+	ch := make(chan MultiroomEvent, len(replay)+32)
+	for _, evt := range replay {
+		ch <- evt
+	}
+	c.subs[id] = ch
+	c.mu.Unlock()
+
+	go func() {
+		<-ctx.Done()
+		c.mu.Lock()
+		if existing, ok := c.subs[id]; ok {
+			delete(c.subs, id)
+			close(existing)
+		}
+		c.mu.Unlock()
+	}()
+
+	return ch, nil
+}
+
+func (c *multiroomCoordinator) applyLocked(cmd MultiroomCommand) (MultiroomEventType, string, error) {
+	switch cmd.Type {
+	case MultiroomCommandCreateGroup:
+		id := strings.TrimSpace(cmd.Group.ID)
+		if err := validateMultiroomID(id, "group id"); err != nil {
+			return "", "", err
+		}
+		if _, exists := c.groups[id]; exists {
+			return "", "", fmt.Errorf("%w: group %q", ErrMultiroomAlreadyExists, id)
+		}
+		if err := validateGroupPatch(cmd.Group); err != nil {
+			return "", "", err
+		}
+		name := strings.TrimSpace(cmd.Group.Name)
+		if name == "" {
+			name = id
+		}
+		playback := strings.TrimSpace(cmd.Group.PlaybackState)
+		if playback == "" {
+			playback = "playing"
+		}
+		c.groups[id] = multiroomGroupState{
+			ID:            id,
+			Name:          name,
+			Source:        cmd.Group.Source,
+			PlaybackState: playback,
+			Members:       make(map[string]struct{}),
+		}
+		return MultiroomEventGroupCreated, id, nil
+
+	case MultiroomCommandUpdateGroup:
+		id := strings.TrimSpace(cmd.GroupID)
+		group, ok := c.groups[id]
+		if !ok {
+			return "", "", fmt.Errorf("%w: group %q", ErrMultiroomNotFound, id)
+		}
+		if err := validateGroupPatch(cmd.Group); err != nil {
+			return "", "", err
+		}
+		if name := strings.TrimSpace(cmd.Group.Name); name != "" {
+			group.Name = name
+		}
+		if cmd.Group.Source.Kind != "" || cmd.Group.Source.URI != "" {
+			group.Source = cmd.Group.Source
+		}
+		if playback := strings.TrimSpace(cmd.Group.PlaybackState); playback != "" {
+			group.PlaybackState = playback
+		}
+		c.groups[id] = group
+		return MultiroomEventGroupUpdated, id, nil
+
+	case MultiroomCommandDeleteGroup:
+		id := strings.TrimSpace(cmd.GroupID)
+		group, ok := c.groups[id]
+		if !ok {
+			return "", "", fmt.Errorf("%w: group %q", ErrMultiroomNotFound, id)
+		}
+		if id == c.defaultGroupID {
+			return "", "", fmt.Errorf("%w: default group cannot be deleted", ErrMultiroomInvalidCommand)
+		}
+		if len(group.Members) != 0 {
+			return "", "", fmt.Errorf("%w: group %q is not empty", ErrMultiroomInvalidCommand, id)
+		}
+		delete(c.groups, id)
+		return MultiroomEventGroupDeleted, id, nil
+
+	case MultiroomCommandReplaceMembers:
+		id := strings.TrimSpace(cmd.GroupID)
+		if _, ok := c.groups[id]; !ok {
+			return "", "", fmt.Errorf("%w: group %q", ErrMultiroomNotFound, id)
+		}
+		if err := validateSpeakerList(cmd.Members); err != nil {
+			return "", "", err
+		}
+		c.replaceMembersLocked(id, cmd.Members)
+		return MultiroomEventTopologyChanged, id, nil
+
+	case MultiroomCommandReplaceTopology:
+		if err := c.validateTopologyLocked(cmd.Topology); err != nil {
+			return "", "", err
+		}
+		for id, group := range c.groups {
+			group.Members = make(map[string]struct{})
+			c.groups[id] = group
+		}
+		defaultGroup := c.groups[c.defaultGroupID]
+		for speakerID, speaker := range c.speakers {
+			speaker.GroupID = c.defaultGroupID
+			c.speakers[speakerID] = speaker
+			defaultGroup.Members[speakerID] = struct{}{}
+		}
+		c.groups[c.defaultGroupID] = defaultGroup
+		groupIDs := sortedTopologyGroupIDs(cmd.Topology)
+		for _, groupID := range groupIDs {
+			c.replaceMembersLocked(groupID, cmd.Topology[groupID])
+		}
+		return MultiroomEventTopologyChanged, "", nil
+
+	default:
+		return "", "", fmt.Errorf("%w: unknown command type %q", ErrMultiroomInvalidCommand, cmd.Type)
+	}
+}
+
+func (c *multiroomCoordinator) replaceMembersLocked(groupID string, members []string) {
+	normalized := normalizeSpeakerIDs(members)
+	memberSet := make(map[string]struct{}, len(normalized))
+	for _, speakerID := range normalized {
+		memberSet[speakerID] = struct{}{}
+	}
+
+	for id, group := range c.groups {
+		for speakerID := range memberSet {
+			delete(group.Members, speakerID)
+		}
+		if id == groupID {
+			group.Members = memberSet
+		}
+		c.groups[id] = group
+	}
+
+	for speakerID, speaker := range c.speakers {
+		if _, keep := memberSet[speakerID]; !keep && speaker.GroupID == groupID {
+			if groupID == c.defaultGroupID {
+				delete(c.speakers, speakerID)
+			} else {
+				speaker.GroupID = c.defaultGroupID
+				c.speakers[speakerID] = speaker
+				defaultGroup := c.groups[c.defaultGroupID]
+				defaultGroup.Members[speakerID] = struct{}{}
+				c.groups[c.defaultGroupID] = defaultGroup
+			}
+		}
+	}
+	for _, speakerID := range normalized {
+		speaker := c.speakers[speakerID]
+		speaker.ID = speakerID
+		speaker.GroupID = groupID
+		c.speakers[speakerID] = speaker
+	}
+}
+
+func (c *multiroomCoordinator) validateTopologyLocked(topology map[string][]string) error {
+	seen := make(map[string]string)
+	for groupID, members := range topology {
+		groupID = strings.TrimSpace(groupID)
+		if _, ok := c.groups[groupID]; !ok {
+			return fmt.Errorf("%w: group %q", ErrMultiroomNotFound, groupID)
+		}
+		if err := validateSpeakerList(members); err != nil {
+			return err
+		}
+		for _, speakerID := range normalizeSpeakerIDs(members) {
+			if previous, ok := seen[speakerID]; ok && previous != groupID {
+				return fmt.Errorf("%w: speaker %q appears in both %q and %q", ErrMultiroomInvalidCommand, speakerID, previous, groupID)
+			}
+			seen[speakerID] = groupID
+		}
+	}
+	return nil
+}
+
+func (c *multiroomCoordinator) snapshotLocked() MultiroomSnapshot {
+	groups := make(map[string]MultiroomGroupSnapshot, len(c.groups))
+	speakers := make(map[string]MultiroomSpeakerSnapshot, len(c.speakers))
+
+	for id, group := range c.groups {
+		groups[id] = MultiroomGroupSnapshot{
+			ID:            group.ID,
+			Name:          group.Name,
+			Source:        group.Source,
+			PlaybackState: group.PlaybackState,
+			Members:       sortedSet(group.Members),
+		}
+	}
+	for id, speaker := range c.speakers {
+		speakers[id] = speaker
+	}
+	return MultiroomSnapshot{
+		Revision:       c.revision,
+		DefaultGroupID: c.defaultGroupID,
+		Groups:         groups,
+		Speakers:       speakers,
+	}
+}
+
+func (c *multiroomCoordinator) appendHistoryLocked(evt MultiroomEvent) {
+	c.history = append(c.history, evt)
+	if len(c.history) > c.historyLimit {
+		copy(c.history, c.history[len(c.history)-c.historyLimit:])
+		c.history = c.history[:c.historyLimit]
+	}
+}
+
+func (c *multiroomCoordinator) publishLocked(evt MultiroomEvent) {
+	for id, ch := range c.subs {
+		select {
+		case ch <- evt:
+		default:
+			delete(c.subs, id)
+			close(ch)
+		}
+	}
+}
+
+func (c *multiroomCoordinator) recordEventLocked(eventType MultiroomEventType, groupID string) MultiroomEvent {
+	c.revision++
+	event := MultiroomEvent{
+		Revision: c.revision,
+		Type:     eventType,
+		GroupID:  groupID,
+		Snapshot: c.snapshotLocked(),
+	}
+	c.appendHistoryLocked(event)
+	c.publishLocked(event)
+	return event
+}
+
+func (c *multiroomCoordinator) restoreSnapshot(snapshot MultiroomSnapshot) error {
+	if snapshot.DefaultGroupID == "" {
+		return fmt.Errorf("%w: default group id is required", ErrMultiroomInvalidCommand)
+	}
+	if _, ok := snapshot.Groups[snapshot.DefaultGroupID]; !ok {
+		return fmt.Errorf("%w: default group %q is missing", ErrMultiroomInvalidCommand, snapshot.DefaultGroupID)
+	}
+	groups := make(map[string]multiroomGroupState, len(snapshot.Groups))
+	seen := make(map[string]string)
+	for id, group := range snapshot.Groups {
+		if err := validateMultiroomID(id, "group id"); err != nil {
+			return err
+		}
+		members := make(map[string]struct{}, len(group.Members))
+		for _, speakerID := range group.Members {
+			if previous, exists := seen[speakerID]; exists {
+				return fmt.Errorf("%w: speaker %q appears in both %q and %q", ErrMultiroomInvalidCommand, speakerID, previous, id)
+			}
+			seen[speakerID] = id
+			members[speakerID] = struct{}{}
+		}
+		playback := group.PlaybackState
+		if playback == "" {
+			playback = "playing"
+		}
+		groups[id] = multiroomGroupState{ID: id, Name: group.Name, Source: group.Source, PlaybackState: playback, Members: members}
+	}
+	speakers := make(map[string]MultiroomSpeakerSnapshot, len(snapshot.Speakers))
+	for id, speaker := range snapshot.Speakers {
+		if _, exists := groups[speaker.GroupID]; !exists {
+			return fmt.Errorf("%w: speaker %q references group %q", ErrMultiroomInvalidCommand, id, speaker.GroupID)
+		}
+		speaker.ID = id
+		speaker.Online = false
+		speakers[id] = speaker
+	}
+	for speakerID, groupID := range seen {
+		speaker, exists := speakers[speakerID]
+		if exists && speaker.GroupID != groupID {
+			return fmt.Errorf("%w: speaker %q membership disagrees with its group_id", ErrMultiroomInvalidCommand, speakerID)
+		}
+		if !exists {
+			speakers[speakerID] = MultiroomSpeakerSnapshot{ID: speakerID, GroupID: groupID}
+		}
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.revision = snapshot.Revision
+	c.defaultGroupID = snapshot.DefaultGroupID
+	c.groups = groups
+	c.speakers = speakers
+	c.history = nil
+	c.idempotency = make(map[string]multiroomIdempotencyRecord)
+	c.idempotencyOrder = nil
+	return nil
+}
+
+func sameIdempotentCommand(a, b MultiroomCommand) bool {
+	a.ExpectedRevision = nil
+	b.ExpectedRevision = nil
+	a.IdempotencyKey = ""
+	b.IdempotencyKey = ""
+	return reflect.DeepEqual(a, b)
+}
+
+func validateMultiroomID(id, label string) error {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return fmt.Errorf("%w: %s is required", ErrMultiroomInvalidCommand, label)
+	}
+	if len(id) > 128 {
+		return fmt.Errorf("%w: %s is too long", ErrMultiroomInvalidCommand, label)
+	}
+	return nil
+}
+
+func validateSpeakerList(members []string) error {
+	seen := make(map[string]struct{}, len(members))
+	for _, raw := range members {
+		id := strings.TrimSpace(raw)
+		if err := validateMultiroomID(id, "speaker id"); err != nil {
+			return err
+		}
+		if _, ok := seen[id]; ok {
+			return fmt.Errorf("%w: duplicate speaker %q", ErrMultiroomInvalidCommand, id)
+		}
+		seen[id] = struct{}{}
+	}
+	return nil
+}
+
+func validateGroupPatch(group MultiroomGroupSpec) error {
+	if len(group.Name) > 256 {
+		return fmt.Errorf("%w: group name is too long", ErrMultiroomInvalidCommand)
+	}
+	if len(group.Source.Kind) > 64 || len(group.Source.URI) > 8192 {
+		return fmt.Errorf("%w: source description is too long", ErrMultiroomInvalidCommand)
+	}
+	switch group.PlaybackState {
+	case "", "playing", "paused", "stopped":
+		return nil
+	default:
+		return fmt.Errorf("%w: unsupported playback state %q", ErrMultiroomInvalidCommand, group.PlaybackState)
+	}
+}
+
+func normalizeSpeakerIDs(members []string) []string {
+	out := make([]string, 0, len(members))
+	for _, raw := range members {
+		out = append(out, strings.TrimSpace(raw))
+	}
+	sort.Strings(out)
+	return out
+}
+
+func sortedSet(set map[string]struct{}) []string {
+	out := make([]string, 0, len(set))
+	for id := range set {
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func sortedTopologyGroupIDs(topology map[string][]string) []string {
+	out := make([]string, 0, len(topology))
+	for id := range topology {
+		out = append(out, strings.TrimSpace(id))
+	}
+	sort.Strings(out)
+	return out
+}

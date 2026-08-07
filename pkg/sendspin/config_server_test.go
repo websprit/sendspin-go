@@ -20,6 +20,8 @@ no_tui: true
 audio: "/srv/music/radio.m3u8"
 discover_clients: true
 daemon: true
+control_token: "secret"
+multiroom_state: "/var/lib/sendspin/multiroom.json"
 `
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatalf("seed: %v", err)
@@ -61,6 +63,9 @@ daemon: true
 	}
 	if cfg.Daemon == nil || !*cfg.Daemon {
 		t.Errorf("daemon = %v, want true", cfg.Daemon)
+	}
+	if cfg.ControlToken != "secret" || cfg.MultiroomState != "/var/lib/sendspin/multiroom.json" {
+		t.Errorf("control config = token %q state %q", cfg.ControlToken, cfg.MultiroomState)
 	}
 }
 

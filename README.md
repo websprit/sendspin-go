@@ -119,6 +119,8 @@ Full API documentation: https://pkg.go.dev/github.com/Sendspin/sendspin-go
 - Automatic resampling to 48kHz for Opus compatibility
 - Multi-codec support (Opus @ 256kbps, PCM fallback)
 - mDNS service advertisement for automatic discovery
+- Android-friendly multiroom REST API with revisioned WebSocket events
+- Independent audio source and synchronized timeline per playback group
 - Real-time terminal UI showing connected clients
 - WebSocket-based streaming with precise timestamps
 
@@ -257,6 +259,33 @@ Run without TUI (streaming logs to stdout):
 - `--no-tui` - Disable TUI, use streaming logs instead
 - `--daemon` - Daemon mode: log to stdout only (journalctl-friendly), no TUI, no log file. Recommended under systemd.
 - `--config` - Path to `server.yaml` config file. Default search: `$SENDSPIN_SERVER_CONFIG`, `~/.config/sendspin/server.yaml`, `/etc/sendspin/server.yaml`.
+- `--control-token` - Require this Bearer token on `/api/v1`. Set it on production hardware; an empty value is intended only for a trusted development LAN.
+- `--multiroom-state` - Persist groups and offline speaker assignments to an atomic JSON state file.
+
+#### Multiroom control API
+
+Players still connect to `/sendspin`. A controller discovers the same service
+over mDNS (`api=/api/v1`) and uses the control endpoints:
+
+```bash
+curl -H 'Authorization: Bearer YOUR_TOKEN' http://SERVER:8927/api/v1/snapshot
+
+curl -X POST http://SERVER:8927/api/v1/groups \
+  -H 'Authorization: Bearer YOUR_TOKEN' \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: create-kitchen-1' \
+  -d '{"id":"kitchen","name":"Kitchen","source":{"uri":"/music/kitchen.flac"}}'
+
+curl -X PUT http://SERVER:8927/api/v1/topology \
+  -H 'Authorization: Bearer YOUR_TOKEN' \
+  -H 'Content-Type: application/json' \
+  -H 'If-Match: "1"' \
+  -d '{"topology":{"kitchen":["speaker-a","speaker-b"]}}'
+```
+
+Use `ws://SERVER:8927/api/v1/events?after_revision=N` for replayable updates.
+See [the implementation plan](docs/multiroom-control-plan.md) for the state,
+atomicity, and reconnect contracts.
 
 #### Server TUI
 

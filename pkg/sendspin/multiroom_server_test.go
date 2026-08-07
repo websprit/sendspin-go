@@ -1,0 +1,208 @@
+// ABOUTME: Integration tests for topology commands against live group runtimes
+// ABOUTME: Verifies offline assignment, atomic moves, and independent sources
+package sendspin
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"testing"
+)
+
+type failingMultiroomStore struct{}
+
+func (failingMultiroomStore) Load(context.Context) (MultiroomSnapshot, error) {
+	return MultiroomSnapshot{}, nil
+}
+func (failingMultiroomStore) Save(context.Context, MultiroomSnapshot) error {
+	return errors.New("disk full")
+}
+
+func TestServerMultiroomAssignsOfflineSpeakerAndMovesLiveRuntime(t *testing.T) {
+	defaultSource := &runtimeTestSource{value: 0x100, rate: 48000, channels: 2}
+	kitchenSource := &runtimeTestSource{value: 0x200, rate: 48000, channels: 2}
+	server, err := NewServer(ServerConfig{
+		Source: defaultSource,
+		SourceFactory: func(_ context.Context, spec SourceSpec) (AudioSource, error) {
+			if spec.URI != "tone:kitchen" {
+				t.Fatalf("unexpected source spec: %+v", spec)
+			}
+			return kitchenSource, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer server.defaultRuntime.Close()
+
+	created, err := server.Multiroom().Apply(context.Background(), MultiroomCommand{
+		Type:  MultiroomCommandCreateGroup,
+		Group: MultiroomGroupSpec{ID: "kitchen", Name: "Kitchen", Source: SourceSpec{URI: "tone:kitchen"}},
+	})
+	if err != nil {
+		t.Fatalf("create group: %v", err)
+	}
+	_, err = server.Multiroom().Apply(context.Background(), MultiroomCommand{
+		Type: MultiroomCommandReplaceMembers, GroupID: "kitchen", Members: []string{"speaker-a"},
+	})
+	if err != nil {
+		t.Fatalf("assign offline speaker: %v", err)
+	}
+
+	client := newRuntimeTestClient("speaker-a")
+	server.clients[client.ID()] = client
+	runtime := server.multiroom.connectClient(client)
+	client.setGroupID(runtime.group.ID())
+	runtime.group.addClient(client)
+	waitForRuntimeCodec(t, client)
+	if got := client.GroupID(); got != "kitchen" {
+		t.Fatalf("connected group = %q, want kitchen", got)
+	}
+	beforeMove, _ := server.Multiroom().Snapshot(context.Background())
+	eventContext, cancelEvents := context.WithCancel(context.Background())
+	defer cancelEvents()
+	events, err := server.Multiroom().Subscribe(eventContext, beforeMove.Revision)
+	if err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+
+	runtime.streamAt(1000, false)
+	raw := (<-client.sendChan).([]byte)
+	if got := decodeRuntimeTestSample(raw); got != kitchenSource.value {
+		t.Fatalf("sample = %#x, want kitchen %#x", got, kitchenSource.value)
+	}
+
+	result, err := server.Multiroom().Apply(context.Background(), MultiroomCommand{
+		Type: MultiroomCommandReplaceMembers, GroupID: created.Snapshot.DefaultGroupID, Members: []string{"speaker-a"},
+	})
+	if err != nil {
+		t.Fatalf("move to default: %v", err)
+	}
+	if got := result.Snapshot.Speakers["speaker-a"].GroupID; got != created.Snapshot.DefaultGroupID {
+		t.Fatalf("snapshot group = %q, want default", got)
+	}
+	event := receiveMultiroomEvent(t, events)
+	if event.Revision != result.Revision || client.GroupID() != created.Snapshot.DefaultGroupID {
+		t.Fatalf("topology event arrived before runtime move: event=%+v client_group=%q", event, client.GroupID())
+	}
+	waitForRuntimeCodec(t, client)
+
+	runtime.streamAt(2000, false)
+	if len(client.sendChan) != 0 {
+		t.Fatal("old group sent audio after the move committed")
+	}
+	server.defaultRuntime.streamAt(2000, false)
+	raw = (<-client.sendChan).([]byte)
+	if got := decodeRuntimeTestSample(raw); got != defaultSource.value {
+		t.Fatalf("sample = %#x, want default %#x", got, defaultSource.value)
+	}
+}
+
+func decodeRuntimeTestSample(chunk []byte) int32 {
+	return int32(chunk[9]) | int32(chunk[10])<<8 | int32(chunk[11])<<16
+}
+
+func TestServerMultiroomRequiresFactoryForAdditionalGroup(t *testing.T) {
+	server, err := NewServer(ServerConfig{Source: NewTestTone(48000, 2)})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer server.defaultRuntime.Close()
+
+	_, err = server.Multiroom().Apply(context.Background(), MultiroomCommand{
+		Type:  MultiroomCommandCreateGroup,
+		Group: MultiroomGroupSpec{ID: "office", Source: SourceSpec{URI: "file:office.flac"}},
+	})
+	if err != ErrSourceFactoryUnavailable {
+		t.Fatalf("error = %v, want ErrSourceFactoryUnavailable", err)
+	}
+	snapshot, _ := server.Multiroom().Snapshot(context.Background())
+	if _, exists := snapshot.Groups["office"]; exists {
+		t.Fatal("group was committed even though its source could not be opened")
+	}
+}
+
+func TestNewServerRestoresPersistedGroupsAndAssignments(t *testing.T) {
+	store := NewJSONMultiroomStore(filepath.Join(t.TempDir(), "multiroom.json"))
+	persisted := MultiroomSnapshot{
+		Revision: 7, DefaultGroupID: "stable-default",
+		Groups: map[string]MultiroomGroupSnapshot{
+			"stable-default": {ID: "stable-default", Name: "Everywhere", Source: SourceSpec{URI: "tone:persisted"}, PlaybackState: "playing", Members: []string{}},
+			"kitchen":        {ID: "kitchen", Name: "Kitchen", Source: SourceSpec{URI: "tone:kitchen"}, PlaybackState: "paused", Members: []string{"speaker-a"}},
+		},
+		Speakers: map[string]MultiroomSpeakerSnapshot{
+			"speaker-a": {ID: "speaker-a", GroupID: "kitchen", Name: "Kitchen speaker"},
+		},
+	}
+	if err := store.Save(context.Background(), persisted); err != nil {
+		t.Fatalf("seed store: %v", err)
+	}
+	configuredSource := &runtimeTestSource{value: 1, rate: 48000, channels: 2}
+	server, err := NewServer(ServerConfig{
+		Source:         configuredSource,
+		SourceSpec:     SourceSpec{URI: "tone:cli"},
+		MultiroomStore: store,
+		SourceFactory: func(_ context.Context, spec SourceSpec) (AudioSource, error) {
+			value := int32(2)
+			if spec.URI == "tone:persisted" {
+				value = 3
+			}
+			return &runtimeTestSource{value: value, rate: 48000, channels: 2}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer func() {
+		for _, runtime := range server.runtimes {
+			_ = runtime.Close()
+		}
+	}()
+	if got := server.Group().ID(); got != "stable-default" {
+		t.Fatalf("default group id = %q", got)
+	}
+	if got := server.defaultRuntime.source.(*runtimeTestSource).value; got != 3 {
+		t.Fatalf("restored default source value = %d, want persisted source 3", got)
+	}
+	if !configuredSource.closed {
+		t.Fatal("unused configured default source was not closed")
+	}
+	snapshot, err := server.Multiroom().Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	if snapshot.Revision != 7 || snapshot.Speakers["speaker-a"].GroupID != "kitchen" || snapshot.Groups["kitchen"].PlaybackState != "paused" {
+		t.Fatalf("restored snapshot = %+v", snapshot)
+	}
+}
+
+func TestServerMultiroomPersistenceFailureLeavesStateAndRuntimeUnchanged(t *testing.T) {
+	prepared := &runtimeTestSource{rate: 48000, channels: 2}
+	server, err := NewServer(ServerConfig{
+		Source:         &runtimeTestSource{rate: 48000, channels: 2},
+		MultiroomStore: failingMultiroomStore{},
+		SourceFactory: func(context.Context, SourceSpec) (AudioSource, error) {
+			return prepared, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer server.defaultRuntime.Close()
+	_, err = server.Multiroom().Apply(context.Background(), MultiroomCommand{
+		Type: MultiroomCommandCreateGroup, Group: MultiroomGroupSpec{ID: "office", Source: SourceSpec{URI: "tone:office"}},
+	})
+	if err == nil {
+		t.Fatal("create group succeeded despite persistence failure")
+	}
+	snapshot, _ := server.Multiroom().Snapshot(context.Background())
+	if _, exists := snapshot.Groups["office"]; exists {
+		t.Fatal("failed command changed coordinator state")
+	}
+	if _, exists := server.runtimes["office"]; exists {
+		t.Fatal("failed command created a runtime")
+	}
+	if !prepared.closed {
+		t.Fatal("prepared source was leaked after persistence failure")
+	}
+}

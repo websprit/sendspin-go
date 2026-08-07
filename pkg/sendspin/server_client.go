@@ -34,7 +34,9 @@ type ServerClient struct {
 	volume int
 	muted  bool
 
-	goodbyeReason string // reason from the last client/goodbye, if any
+	goodbyeReason   string // reason from the last client/goodbye, if any
+	groupID         string
+	groupGeneration uint64
 
 	codec         string
 	opusEncoder   *encode.OpusEncoder
@@ -157,6 +159,26 @@ func (c *ServerClient) Codec() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.codec
+}
+
+// GroupID returns the playback group currently owning this connection.
+func (c *ServerClient) GroupID() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.groupID
+}
+
+func (c *ServerClient) setGroupID(groupID string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.groupID = groupID
+	c.groupGeneration++
+}
+
+func (c *ServerClient) groupAssignment() (string, uint64) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.groupID, c.groupGeneration
 }
 
 // NewServerClientFromConn wraps an existing WebSocket connection in a
