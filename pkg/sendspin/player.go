@@ -106,6 +106,10 @@ type PlayerConfig struct {
 	// Must not block. Runs on the audio consumption goroutine.
 	ProcessCallback func([]int32)
 
+	// AudioClock controls long-term sound-card drift correction. Correction is
+	// active by default when Output implements output.ClockedOutput.
+	AudioClock AudioClockConfig
+
 	// Reconnect controls automatic reconnection behavior when the protocol
 	// connection drops. Disabled by default.
 	Reconnect ReconnectConfig
@@ -142,25 +146,33 @@ type PlayerState struct {
 }
 
 type PlayerStats struct {
-	Received    int64
-	Played      int64
-	Dropped     int64
-	BufferDepth int // milliseconds
-	SyncRTT     int64
-	SyncQuality sendspinsync.Quality
+	Received           int64
+	Played             int64
+	Dropped            int64
+	BufferDepth        int // scheduler queue, milliseconds
+	SyncRTT            int64
+	SyncQuality        sendspinsync.Quality
+	OutputBufferFrames int
+	OutputPlayedFrames uint64
+	OutputUnderruns    uint64
+	RateAdjustmentPPM  float64
 }
 
 // Player provides high-level audio playback from Sendspin servers.
 // It composes a Receiver (connect/sync/decode/schedule) with an audio output backend.
 type Player struct {
-	config       PlayerConfig
-	receiver     *Receiver
-	output       output.Output
-	state        PlayerState
-	stateMu      stdsync.Mutex
-	ctx          context.Context
-	cancel       context.CancelFunc
-	capsResolved bool // probe runs once at first Connect; reconnects reuse the cached caps
+	config            PlayerConfig
+	receiver          *Receiver
+	output            output.Output
+	state             PlayerState
+	stateMu           stdsync.Mutex
+	audioClockMu      stdsync.Mutex
+	audioClock        *adaptiveAudioClock
+	streamGeneration  uint64
+	streamLifecycleMu stdsync.Mutex
+	ctx               context.Context
+	cancel            context.CancelFunc
+	capsResolved      bool // probe runs once at first Connect; reconnects reuse the cached caps
 }
 
 func NewPlayer(config PlayerConfig) (*Player, error) {
@@ -226,21 +238,22 @@ func (p *Player) Connect() error {
 func (p *Player) buildReceiver(addr string) (*Receiver, error) {
 	p.ensureCapsResolved()
 	return NewReceiver(ReceiverConfig{
-		ServerAddr:     addr,
-		PlayerName:     p.config.PlayerName,
-		BufferMs:       p.config.BufferMs,
-		StaticDelayMs:  p.config.StaticDelayMs,
-		PreferredCodec: p.config.PreferredCodec,
-		BufferCapacity: p.config.BufferCapacity,
-		MaxSampleRate:  p.config.MaxSampleRate,
-		MaxBitDepth:    p.config.MaxBitDepth,
-		ClientID:       p.config.ClientID,
-		DeviceInfo:     p.config.DeviceInfo,
-		DecoderFactory: p.config.DecoderFactory,
-		OnMetadata:     p.config.OnMetadata,
-		OnStreamStart:  p.onStreamStart,
-		OnStreamEnd:    p.onStreamEnd,
-		OnError:        p.config.OnError,
+		ServerAddr:              addr,
+		PlayerName:              p.config.PlayerName,
+		BufferMs:                p.config.BufferMs,
+		StaticDelayMs:           p.config.StaticDelayMs,
+		PreferredCodec:          p.config.PreferredCodec,
+		BufferCapacity:          p.config.BufferCapacity,
+		MaxSampleRate:           p.config.MaxSampleRate,
+		MaxBitDepth:             p.config.MaxBitDepth,
+		ClientID:                p.config.ClientID,
+		DeviceInfo:              p.config.DeviceInfo,
+		DecoderFactory:          p.config.DecoderFactory,
+		OnMetadata:              p.config.OnMetadata,
+		OnStreamStartGeneration: p.onStreamStart,
+		OnStreamClear:           p.onStreamClear,
+		OnStreamEnd:             p.onStreamEnd,
+		OnError:                 p.config.OnError,
 		OnCommand: func(cmd protocol.PlayerCommand) {
 			switch cmd.Command {
 			case "volume":
@@ -391,8 +404,16 @@ func jitter(d time.Duration, frac float64) time.Duration {
 	return time.Duration(float64(d) * (1 + delta))
 }
 
-func (p *Player) onStreamStart(format audio.Format) {
+func (p *Player) onStreamStart(format audio.Format, generation uint64) {
+	p.streamLifecycleMu.Lock()
+	defer p.streamLifecycleMu.Unlock()
+
 	p.stateMu.Lock()
+	if generation < p.streamGeneration {
+		p.stateMu.Unlock()
+		return
+	}
+	p.streamGeneration = generation
 	if p.output == nil {
 		p.output = output.NewMalgo(p.config.AudioDevice)
 	}
@@ -407,6 +428,19 @@ func (p *Player) onStreamStart(format audio.Format) {
 		p.notifyError(fmt.Errorf("failed to initialize output: %w", err))
 		return
 	}
+	// Open may reuse a same-format device. A stream/start is still a hard
+	// content boundary, so no PCM from the previous stream may remain queued.
+	if clearable, ok := o.(output.ClearableOutput); ok {
+		clearable.Clear()
+	}
+
+	p.audioClockMu.Lock()
+	if _, ok := o.(output.ClockedOutput); ok && !p.config.AudioClock.Disabled {
+		p.audioClock = newAdaptiveAudioClock(format, p.config.AudioClock)
+	} else {
+		p.audioClock = nil
+	}
+	p.audioClockMu.Unlock()
 
 	p.stateMu.Lock()
 	vol := p.state.Volume
@@ -430,6 +464,27 @@ func (p *Player) onStreamEnd() {
 	p.notifyStateChange()
 }
 
+func (p *Player) onStreamClear(generation uint64) {
+	p.streamLifecycleMu.Lock()
+	defer p.streamLifecycleMu.Unlock()
+
+	p.stateMu.Lock()
+	if generation < p.streamGeneration {
+		p.stateMu.Unlock()
+		return
+	}
+	p.streamGeneration = generation
+	o := p.output
+	p.stateMu.Unlock()
+	if clearable, ok := o.(output.ClearableOutput); ok {
+		clearable.Clear()
+	}
+
+	p.audioClockMu.Lock()
+	p.audioClock.reset()
+	p.audioClockMu.Unlock()
+}
+
 func (p *Player) consumeAudio(recv *Receiver) {
 	for {
 		select {
@@ -437,15 +492,65 @@ func (p *Player) consumeAudio(recv *Receiver) {
 			if !ok {
 				return
 			}
+			// Treat generation validation, rate conversion, and the output write
+			// as one stream-lifecycle transaction. Clear/start waits for an
+			// in-flight old-generation write, then discards anything it queued.
+			p.streamLifecycleMu.Lock()
+			p.stateMu.Lock()
+			o := p.output
+			generation := p.streamGeneration
+			p.stateMu.Unlock()
+			if buf.StreamGeneration != generation {
+				p.streamLifecycleMu.Unlock()
+				continue
+			}
+
+			if buf.EndOfStream {
+				var writeErr error
+				ending, canEnd := o.(output.StreamEndingOutput)
+				if canEnd {
+					ending.BeginStreamEnd()
+				}
+				p.audioClockMu.Lock()
+				tail := p.audioClock.drain()
+				p.audioClockMu.Unlock()
+				if o != nil && len(tail) > 0 {
+					writeErr = o.Write(tail)
+				}
+				if canEnd {
+					ending.EndStream()
+				}
+				p.streamLifecycleMu.Unlock()
+				if writeErr != nil {
+					p.notifyError(fmt.Errorf("playback drain error: %w", writeErr))
+				}
+				continue
+			}
 
 			if p.config.ProcessCallback != nil {
 				p.config.ProcessCallback(buf.Samples)
 			}
 
-			if p.output != nil {
-				if err := p.output.Write(buf.Samples); err != nil {
-					p.notifyError(fmt.Errorf("playback error: %w", err))
+			var writeErr error
+			if o != nil {
+				samples := buf.Samples
+				if clocked, ok := o.(output.ClockedOutput); ok {
+					p.audioClockMu.Lock()
+					if p.audioClock != nil {
+						samples = p.audioClock.process(samples, clocked.BufferedFrames(), time.Now())
+					}
+					p.audioClockMu.Unlock()
 				}
+
+				if len(samples) == 0 {
+					p.streamLifecycleMu.Unlock()
+					continue
+				}
+				writeErr = o.Write(samples)
+			}
+			p.streamLifecycleMu.Unlock()
+			if writeErr != nil {
+				p.notifyError(fmt.Errorf("playback error: %w", writeErr))
 			}
 
 		case <-p.ctx.Done():
@@ -575,6 +680,18 @@ func (p *Player) Stats() PlayerStats {
 		stats.SyncRTT = rs.SyncRTT
 		stats.SyncQuality = rs.SyncQuality
 	}
+
+	p.stateMu.Lock()
+	o := p.output
+	p.stateMu.Unlock()
+	if clocked, ok := o.(output.ClockedOutput); ok {
+		stats.OutputBufferFrames = clocked.BufferedFrames()
+		stats.OutputPlayedFrames = clocked.PlayedFrames()
+		stats.OutputUnderruns = clocked.Underruns()
+	}
+	p.audioClockMu.Lock()
+	stats.RateAdjustmentPPM = p.audioClock.currentPPM()
+	p.audioClockMu.Unlock()
 
 	return stats
 }

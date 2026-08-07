@@ -102,6 +102,28 @@ func (s *Scheduler) Schedule(buf audio.Buffer) {
 	s.bufferMu.Unlock()
 }
 
+// EndStream inserts an ordered marker behind all PCM currently waiting in the
+// scheduler. The Player uses it to drain stateful DSP only after earlier audio
+// has crossed the same output channel.
+func (s *Scheduler) EndStream(generation uint64) {
+	s.bufferMu.Lock()
+	playAt := time.Now()
+	for _, queued := range s.bufferQ.items {
+		if queued.PlayAt.After(playAt) {
+			playAt = queued.PlayAt
+		}
+	}
+	heap.Push(s.bufferQ, audio.Buffer{
+		PlayAt:           playAt.Add(time.Nanosecond),
+		StreamGeneration: generation,
+		EndOfStream:      true,
+	})
+	// A short finite stream must drain even if it ended before reaching the
+	// normal startup-buffer target.
+	s.buffering = false
+	s.bufferMu.Unlock()
+}
+
 func (s *Scheduler) Run() {
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
@@ -136,7 +158,16 @@ func (s *Scheduler) processQueue() {
 
 		delay := buf.PlayAt.Sub(now)
 
-		if delay > 50*time.Millisecond {
+		if buf.EndOfStream {
+			heap.Pop(s.bufferQ)
+			s.bufferMu.Unlock()
+			select {
+			case s.output <- buf:
+			case <-s.ctx.Done():
+				return
+			}
+			s.bufferMu.Lock()
+		} else if delay > 50*time.Millisecond {
 			// Too early — wait for next tick
 			break
 		} else if delay < -50*time.Millisecond {

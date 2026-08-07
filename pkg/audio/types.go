@@ -21,10 +21,12 @@ type Format struct {
 
 // Buffer represents decoded PCM audio
 type Buffer struct {
-	Timestamp int64     // Server timestamp (microseconds)
-	PlayAt    time.Time // Local play time
-	Samples   []int32   // PCM samples (int32 to support both 16-bit and 24-bit)
-	Format    Format
+	Timestamp        int64     // Server timestamp (microseconds)
+	PlayAt           time.Time // Local play time
+	Samples          []int32   // PCM samples (int32 to support both 16-bit and 24-bit)
+	Format           Format
+	StreamGeneration uint64 // Receiver stream epoch; stale buffers have an older value
+	EndOfStream      bool   // ordered marker; drain retained DSP state after earlier buffers
 }
 
 // SampleToInt16 converts int32 sample to int16 (for 16-bit playback)

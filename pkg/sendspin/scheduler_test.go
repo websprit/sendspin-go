@@ -3,12 +3,38 @@
 package sendspin
 
 import (
+	"container/heap"
 	"testing"
 	"time"
 
 	"github.com/Sendspin/sendspin-go/pkg/audio"
 	"github.com/Sendspin/sendspin-go/pkg/sync"
 )
+
+func TestScheduler_EndStreamMarkerFollowsQueuedPCM(t *testing.T) {
+	sched := NewScheduler(sync.NewClockSync(), 200, 0)
+	defer sched.Stop()
+	now := time.Now()
+
+	sched.bufferMu.Lock()
+	sched.buffering = false
+	heap.Push(sched.bufferQ, audio.Buffer{PlayAt: now.Add(-2 * time.Millisecond), Samples: []int32{1}, StreamGeneration: 7})
+	heap.Push(sched.bufferQ, audio.Buffer{PlayAt: now.Add(-time.Millisecond), Samples: []int32{2}, StreamGeneration: 7})
+	sched.bufferMu.Unlock()
+	sched.EndStream(7)
+	sched.processQueue()
+
+	for i, wantEnd := range []bool{false, false, true} {
+		select {
+		case got := <-sched.Output():
+			if got.EndOfStream != wantEnd {
+				t.Fatalf("output %d EndOfStream = %v, want %v", i, got.EndOfStream, wantEnd)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for output %d", i)
+		}
+	}
+}
 
 // TestScheduler_StaticDelayShift is a regression guard for the
 // --static-delay-ms feature. With an unsynced ClockSync,

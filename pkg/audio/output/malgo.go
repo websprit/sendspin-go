@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -42,7 +43,18 @@ type Malgo struct {
 	// Ring buffer for callback-based playback
 	ringBuffer *RingBuffer
 	mu         sync.Mutex
+	writeMu    sync.Mutex
+
+	started      atomic.Bool
+	ending       atomic.Uint32 // 0=active, 1=tail pending, 2=tail fully queued
+	playedFrames atomic.Uint64
+	underruns    atomic.Uint64
 }
+
+var (
+	_ ClockedOutput   = (*Malgo)(nil)
+	_ ClearableOutput = (*Malgo)(nil)
+)
 
 // RingBuffer provides thread-safe circular buffer for audio samples
 type RingBuffer struct {
@@ -110,6 +122,15 @@ func (rb *RingBuffer) Free() int {
 	rb.mu.Lock()
 	defer rb.mu.Unlock()
 	return rb.size - rb.count
+}
+
+// Clear discards all queued samples.
+func (rb *RingBuffer) Clear() {
+	rb.mu.Lock()
+	rb.readPos = 0
+	rb.writePos = 0
+	rb.count = 0
+	rb.mu.Unlock()
 }
 
 // NewMalgo constructs a new malgo-backed audio output. deviceName selects a
@@ -214,6 +235,10 @@ func matchDevice(devices []PlaybackDevice, requested string) (*PlaybackDevice, e
 }
 
 func (m *Malgo) Open(sampleRate, channels, bitDepth int) error {
+	// Lock order is writeMu then mu. Reconfiguration must not replace the
+	// device or ring buffer while a previous stream is still writing PCM.
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -255,6 +280,10 @@ func (m *Malgo) Open(sampleRate, channels, bitDepth int) error {
 	// Create ring buffer (80ms capacity - tuned for Music Assistant)
 	bufferSamples := (sampleRate * channels * 80) / 1000
 	m.ringBuffer = NewRingBuffer(bufferSamples)
+	m.started.Store(false)
+	m.ending.Store(0)
+	m.playedFrames.Store(0)
+	m.underruns.Store(0)
 
 	deviceConfig := malgo.DefaultDeviceConfig(malgo.Playback)
 	deviceConfig.Playback.Format = format
@@ -356,6 +385,9 @@ func (m *Malgo) Open(sampleRate, channels, bitDepth int) error {
 // Returns an error only if no drain progress occurs for maxStallTime,
 // which indicates the audio callback itself has stalled.
 func (m *Malgo) Write(samples []int32) error {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+
 	if !m.ready {
 		return fmt.Errorf("output not initialized")
 	}
@@ -373,6 +405,7 @@ func (m *Malgo) Write(samples []int32) error {
 		n := m.ringBuffer.Write(volumedSamples[written:])
 		if n > 0 {
 			written += n
+			m.started.Store(true)
 			lastProgress = time.Now()
 			continue
 		}
@@ -397,7 +430,18 @@ func (m *Malgo) dataCallback(pOutput []byte, frameCount uint32) {
 	totalSamples := int(frameCount) * m.channels
 	samples := make([]int32, totalSamples)
 
-	m.ringBuffer.Read(samples)
+	read := m.ringBuffer.Read(samples)
+	if m.started.Load() {
+		m.playedFrames.Add(uint64(frameCount))
+		ending := m.ending.Load()
+		if read < totalSamples && ending == 0 {
+			m.underruns.Add(1)
+		}
+		if ending == 2 && m.ringBuffer.Available() == 0 {
+			m.started.Store(false)
+			m.ending.Store(0)
+		}
+	}
 
 	switch m.bitDepth {
 	case 16:
@@ -406,6 +450,56 @@ func (m *Malgo) dataCallback(pOutput []byte, frameCount uint32) {
 		m.write24Bit(pOutput, samples)
 	case 32:
 		m.write32Bit(pOutput, samples)
+	}
+}
+
+// BufferedFrames returns PCM frames queued for the audio callback.
+func (m *Malgo) BufferedFrames() int {
+	m.mu.Lock()
+	ringBuffer := m.ringBuffer
+	channels := m.channels
+	m.mu.Unlock()
+	if ringBuffer == nil || channels <= 0 {
+		return 0
+	}
+	return ringBuffer.Available() / channels
+}
+
+// PlayedFrames returns callback frames emitted after playback first received data.
+func (m *Malgo) PlayedFrames() uint64 {
+	return m.playedFrames.Load()
+}
+
+// Underruns returns callback invocations that had to zero-fill missing PCM.
+func (m *Malgo) Underruns() uint64 {
+	return m.underruns.Load()
+}
+
+// Clear discards PCM queued for the callback and marks playback inactive until
+// the next successful Write.
+func (m *Malgo) Clear() {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+
+	m.started.Store(false)
+	m.ending.Store(0)
+	if m.ringBuffer != nil {
+		m.ringBuffer.Clear()
+	}
+}
+
+// BeginStreamEnd marks the interval in which the Player drains stateful DSP.
+// Callback shortages in this interval are expected tail handling, not device
+// underruns. EndStream arms the transition to idle after the tail is queued.
+func (m *Malgo) BeginStreamEnd() {
+	m.ending.Store(1)
+}
+
+func (m *Malgo) EndStream() {
+	m.ending.Store(2)
+	if m.ringBuffer == nil || m.ringBuffer.Available() == 0 {
+		m.started.Store(false)
+		m.ending.Store(0)
 	}
 }
 
@@ -440,6 +534,9 @@ func (m *Malgo) write32Bit(output []byte, samples []int32) {
 }
 
 func (m *Malgo) Close() error {
+	// Match Open's lock order so shutdown cannot invalidate an in-flight Write.
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 

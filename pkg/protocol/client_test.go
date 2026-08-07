@@ -85,6 +85,33 @@ func TestHandleBinaryMessage_AudioChunkRouting(t *testing.T) {
 	if string(chunk.Data) != string(payload) {
 		t.Errorf("data = %x, want %x", chunk.Data, payload)
 	}
+	if chunk.Sequence != 1 {
+		t.Errorf("sequence = %d, want 1", chunk.Sequence)
+	}
+}
+
+func TestHandleJSONMessage_StreamEndRecordsEarlierAudioSequence(t *testing.T) {
+	client := NewClient(Config{ServerAddr: "localhost:0", ClientID: "t", Name: "t"})
+	client.handleBinaryMessage(buildBinaryFrame(AudioChunkMessageType, 1, []byte{1}))
+	client.handleBinaryMessage(buildBinaryFrame(AudioChunkMessageType, 2, []byte{2}))
+
+	message, err := json.Marshal(Message{Type: "stream/end", Payload: StreamEnd{Roles: []string{"player"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.handleJSONMessage(message)
+
+	select {
+	case end := <-client.StreamEnd:
+		if end.AfterAudioSequence != 2 {
+			t.Fatalf("AfterAudioSequence = %d, want 2", end.AfterAudioSequence)
+		}
+		if end.LifecycleSequence != 1 {
+			t.Fatalf("LifecycleSequence = %d, want 1", end.LifecycleSequence)
+		}
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("expected stream/end on channel")
+	}
 }
 
 // TestHandleBinaryMessage_ArtworkRouting covers all four artwork channel IDs

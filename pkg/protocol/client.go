@@ -96,13 +96,18 @@ type Client struct {
 	rawServerHello []byte
 
 	connected bool
-	ctx       context.Context
-	cancel    context.CancelFunc
+	// audioSequence is owned by readMessages and preserves wire ordering when
+	// audio chunks and JSON lifecycle messages fan out to separate channels.
+	audioSequence     uint64
+	lifecycleSequence uint64
+	ctx               context.Context
+	cancel            context.CancelFunc
 }
 
 type AudioChunk struct {
 	Timestamp int64 // Microseconds, server clock
 	Data      []byte
+	Sequence  uint64 // Local wire-order sequence; not part of the protocol payload
 }
 
 // ArtworkChunk is an incoming binary artwork frame routed from the artwork@v1 role.
@@ -453,8 +458,9 @@ func (c *Client) handleBinaryMessage(data []byte) {
 
 	switch {
 	case msgType == AudioChunkMessageType:
+		c.audioSequence++
 		select {
-		case c.AudioChunks <- AudioChunk{Timestamp: timestamp, Data: payload}:
+		case c.AudioChunks <- AudioChunk{Timestamp: timestamp, Data: payload, Sequence: c.audioSequence}:
 		case <-c.ctx.Done():
 		}
 	case msgType >= ArtworkChannel0MessageType && msgType <= ArtworkChannel3MessageType:
@@ -518,6 +524,8 @@ func (c *Client) handleJSONMessage(data []byte) {
 			log.Printf("Failed to parse stream/start: %v", err)
 			return
 		}
+		c.lifecycleSequence++
+		start.LifecycleSequence = c.lifecycleSequence
 		select {
 		case c.StreamStart <- start:
 		case <-c.ctx.Done():
@@ -529,6 +537,8 @@ func (c *Client) handleJSONMessage(data []byte) {
 			log.Printf("Failed to parse stream/clear: %v", err)
 			return
 		}
+		c.lifecycleSequence++
+		clear.LifecycleSequence = c.lifecycleSequence
 		select {
 		case c.StreamClear <- clear:
 		case <-c.ctx.Done():
@@ -540,6 +550,9 @@ func (c *Client) handleJSONMessage(data []byte) {
 			log.Printf("Failed to parse stream/end: %v", err)
 			return
 		}
+		c.lifecycleSequence++
+		end.LifecycleSequence = c.lifecycleSequence
+		end.AfterAudioSequence = c.audioSequence
 		select {
 		case c.StreamEnd <- end:
 		case <-c.ctx.Done():

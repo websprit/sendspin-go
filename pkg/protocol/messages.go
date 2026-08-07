@@ -134,8 +134,9 @@ type ArtworkStreamChannel struct {
 // StreamStart notifies the client of stream format (nested structure).
 // Player and Artwork fields are independent — a server may send either or both.
 type StreamStart struct {
-	Player  *StreamStartPlayer  `json:"player,omitempty"`
-	Artwork *StreamStartArtwork `json:"artwork,omitempty"`
+	Player            *StreamStartPlayer  `json:"player,omitempty"`
+	Artwork           *StreamStartArtwork `json:"artwork,omitempty"`
+	LifecycleSequence uint64              `json:"-"`
 }
 
 // ServerStateMessage is sent as server/state with role-specific objects
@@ -244,12 +245,15 @@ type GroupUpdate struct {
 
 // StreamClear instructs clients to clear buffers (for seek)
 type StreamClear struct {
-	Roles []string `json:"roles,omitempty"` // Roles to clear: "player", "visualizer"
+	Roles             []string `json:"roles,omitempty"` // Roles to clear: "player", "visualizer"
+	LifecycleSequence uint64   `json:"-"`
 }
 
 // StreamEnd ends streams for specified roles
 type StreamEnd struct {
-	Roles []string `json:"roles,omitempty"` // Roles to end (omit = all)
+	Roles              []string `json:"roles,omitempty"` // Roles to end (omit = all)
+	LifecycleSequence  uint64   `json:"-"`
+	AfterAudioSequence uint64   `json:"-"` // Last audio message preceding this event on the wire
 }
 
 // RequestFormatPlayer carries the player-role fields of a stream/request-format

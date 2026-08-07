@@ -489,18 +489,41 @@ The player uses a sophisticated scheduling system to ensure perfectly synchroniz
 1. WebSocket client receives timestamped audio chunks
 2. Clock sync system converts server timestamps to local time
 3. Priority queue scheduler with startup buffering (200ms)
-4. Persistent audio player with streaming I/O pipe
-5. Software volume control and mixing
+4. Hardware-facing ring buffer with fill-level telemetry
+5. Adaptive resampling for long-term sound-card clock drift
+6. Software volume control and audio-device output
 
 ### Clock Synchronization
 
-The player uses a simple, robust clock synchronization system:
+The player uses two complementary synchronization loops:
 
-- Calculates server loop origin on first sync
-- Direct time base matching (no drift prediction)
-- Continuous RTT measurement for quality monitoring
+- NTP-style four-timestamp measurements estimate server/client clock offset
+- A two-dimensional Kalman filter tracks both offset and clock drift
+- Minimum-RTT samples reduce the effect of temporary network queueing
 - Microsecond precision timestamps
 - 500ms startup buffer matches server's lead time
+
+The default Malgo output also reports its queued and played PCM frames. Player
+keeps that hardware-facing buffer near a 40ms target with a bounded PI
+controller and a streaming adaptive resampler (default limit: ±500ppm). The
+default resampler is a pure-Go, 128-tap, 1024-phase Blackman-Harris
+windowed-sinc ASRC. It keeps FIR and fractional-phase state across network
+chunks and adds about 64 frames of look-ahead. An ordered stream-end marker
+drains that retained tail after the final decoded block, so finite tracks are
+not truncated. This second loop corrects
+sound-card crystal drift; it is separate from network clock synchronization.
+
+Custom outputs that only implement `output.Output` remain compatible and play
+without adaptive correction. Implement `output.ClockedOutput` to opt a custom
+backend into the loop. Resource-constrained clients can select the cheaper
+linear interpolator, or disable the loop entirely:
+
+```go
+AudioClock: sendspin.AudioClockConfig{
+    Resampler: sendspin.AudioClockResamplerLinear,
+    // Disabled: true,
+},
+```
 
 ## Example: Multi-Room Setup
 

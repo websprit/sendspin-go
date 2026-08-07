@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	stdsync "sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Sendspin/sendspin-go/pkg/audio"
@@ -42,14 +43,16 @@ type ReceiverConfig struct {
 	// MaxBitDepth caps the highest BitDepth advertised to the server.  0 = no cap.
 	MaxBitDepth int
 	// ClientID is the already-resolved client_id to advertise in client/hello.
-	ClientID       string
-	DeviceInfo     DeviceInfo
-	DecoderFactory func(audio.Format) (decode.Decoder, error)
-	OnMetadata     func(Metadata)
-	OnStreamStart  func(audio.Format)
-	OnStreamEnd    func()
-	OnError        func(error)
-	OnCommand      func(protocol.PlayerCommand)
+	ClientID                string
+	DeviceInfo              DeviceInfo
+	DecoderFactory          func(audio.Format) (decode.Decoder, error)
+	OnMetadata              func(Metadata)
+	OnStreamStart           func(audio.Format)
+	OnStreamStartGeneration func(audio.Format, uint64)
+	OnStreamClear           func(uint64)
+	OnStreamEnd             func()
+	OnError                 func(error)
+	OnCommand               func(protocol.PlayerCommand)
 }
 
 type ReceiverStats struct {
@@ -62,23 +65,29 @@ type ReceiverStats struct {
 }
 
 type Receiver struct {
-	config          ReceiverConfig
-	client          *protocol.Client
-	clockSync       *sync.ClockSync
-	scheduler       *Scheduler
-	decoder         decode.Decoder
-	format          audio.Format
-	output          chan audio.Buffer
-	ctx             context.Context
-	cancel          context.CancelFunc
-	schedulerCancel context.CancelFunc
-	serverAddr      string
-	connected       bool
-	streamMu        stdsync.Mutex
-	metadataMu      stdsync.Mutex
-	mergedMetadata  Metadata
-	pendingMetadata []*protocol.MetadataState
-	clockNow        func() int64
+	config           ReceiverConfig
+	client           *protocol.Client
+	clockSync        *sync.ClockSync
+	scheduler        *Scheduler
+	decoder          decode.Decoder
+	format           audio.Format
+	output           chan audio.Buffer
+	ctx              context.Context
+	cancel           context.CancelFunc
+	schedulerCancel  context.CancelFunc
+	serverAddr       string
+	connected        bool
+	streamMu         stdsync.Mutex
+	streamGeneration uint64
+	audioProcessed   atomic.Uint64
+	audioProgress    chan struct{}
+	lifecycleOrderMu stdsync.Mutex
+	lifecycleDone    uint64
+	lifecycleChanged chan struct{}
+	metadataMu       stdsync.Mutex
+	mergedMetadata   Metadata
+	pendingMetadata  []*protocol.MetadataState
+	clockNow         func() int64
 }
 
 func NewReceiver(config ReceiverConfig) (*Receiver, error) {
@@ -107,12 +116,14 @@ func NewReceiver(config ReceiverConfig) (*Receiver, error) {
 	clockSync := sync.NewClockSync()
 
 	r := &Receiver{
-		config:     config,
-		clockSync:  clockSync,
-		output:     make(chan audio.Buffer, 10),
-		ctx:        ctx,
-		cancel:     cancel,
-		serverAddr: config.ServerAddr,
+		config:           config,
+		clockSync:        clockSync,
+		output:           make(chan audio.Buffer, 10),
+		audioProgress:    make(chan struct{}, 1),
+		lifecycleChanged: make(chan struct{}),
+		ctx:              ctx,
+		cancel:           cancel,
+		serverAddr:       config.ServerAddr,
 	}
 	r.clockNow = r.clockSync.ServerMicrosNow
 
@@ -240,8 +251,12 @@ func (r *Receiver) handleStreamStart() {
 	for {
 		select {
 		case start := <-r.client.StreamStart:
+			if !r.waitForLifecycleTurn(start.LifecycleSequence) {
+				return
+			}
 			if start.Player == nil {
 				log.Printf("Received stream/start with no player info")
+				r.markLifecycleDone(start.LifecycleSequence)
 				continue
 			}
 
@@ -275,12 +290,9 @@ func (r *Receiver) handleStreamStart() {
 
 			if err != nil {
 				r.notifyError(fmt.Errorf("failed to create decoder: %w", err))
+				r.markLifecycleDone(start.LifecycleSequence)
 				continue
 			}
-			if r.config.OnStreamStart != nil {
-				r.config.OnStreamStart(format)
-			}
-
 			newCtx, newCancel := context.WithCancel(r.ctx)
 			newScheduler := NewScheduler(r.clockSync, r.config.BufferMs, r.config.StaticDelayMs)
 
@@ -290,6 +302,8 @@ func (r *Receiver) handleStreamStart() {
 			r.streamMu.Lock()
 			oldScheduler := r.scheduler
 			oldCancel := r.schedulerCancel
+			r.streamGeneration++
+			generation := r.streamGeneration
 			r.decoder = decoder
 			r.format = format
 			r.schedulerCancel = newCancel
@@ -302,9 +316,16 @@ func (r *Receiver) handleStreamStart() {
 			if oldScheduler != nil {
 				oldScheduler.Stop()
 			}
+			if r.config.OnStreamStartGeneration != nil {
+				r.config.OnStreamStartGeneration(format, generation)
+			}
+			if r.config.OnStreamStart != nil {
+				r.config.OnStreamStart(format)
+			}
 
 			go newScheduler.Run()
 			go r.pumpSchedulerOutput(newCtx, newScheduler)
+			r.markLifecycleDone(start.LifecycleSequence)
 
 		case <-r.ctx.Done():
 			return
@@ -329,36 +350,96 @@ func (r *Receiver) handleAudioChunks() {
 	for {
 		select {
 		case chunk := <-r.client.AudioChunks:
-			r.streamMu.Lock()
-			decoder := r.decoder
-			scheduler := r.scheduler
-			format := r.format
-			r.streamMu.Unlock()
-
-			if decoder == nil || scheduler == nil {
-				continue
-			}
-
-			pcm, err := decoder.Decode(chunk.Data)
-			if err != nil {
-				r.notifyError(fmt.Errorf("decode error: %w", err))
-				continue
-			}
-			if len(pcm) == 0 {
-				continue
-			}
-
-			buf := audio.Buffer{
-				Timestamp: chunk.Timestamp,
-				Samples:   pcm,
-				Format:    format,
-			}
-			scheduler.Schedule(buf)
+			r.processAudioChunk(chunk)
 
 		case <-r.ctx.Done():
 			return
 		}
 	}
+}
+
+func (r *Receiver) processAudioChunk(chunk protocol.AudioChunk) {
+	defer r.markAudioProcessed(chunk.Sequence)
+
+	r.streamMu.Lock()
+	decoder := r.decoder
+	scheduler := r.scheduler
+	format := r.format
+	generation := r.streamGeneration
+	r.streamMu.Unlock()
+
+	if decoder == nil || scheduler == nil {
+		return
+	}
+
+	pcm, err := decoder.Decode(chunk.Data)
+	if err != nil {
+		r.notifyError(fmt.Errorf("decode error: %w", err))
+		return
+	}
+	if len(pcm) == 0 {
+		return
+	}
+
+	scheduler.Schedule(audio.Buffer{
+		Timestamp:        chunk.Timestamp,
+		Samples:          pcm,
+		Format:           format,
+		StreamGeneration: generation,
+	})
+}
+
+func (r *Receiver) markAudioProcessed(sequence uint64) {
+	if sequence == 0 {
+		return
+	}
+	r.audioProcessed.Store(sequence)
+	select {
+	case r.audioProgress <- struct{}{}:
+	default:
+	}
+}
+
+func (r *Receiver) waitForAudioSequence(sequence uint64) bool {
+	for r.audioProcessed.Load() < sequence {
+		select {
+		case <-r.audioProgress:
+		case <-r.ctx.Done():
+			return false
+		}
+	}
+	return true
+}
+
+func (r *Receiver) waitForLifecycleTurn(sequence uint64) bool {
+	if sequence == 0 {
+		return true
+	}
+	for {
+		r.lifecycleOrderMu.Lock()
+		if r.lifecycleDone+1 == sequence {
+			r.lifecycleOrderMu.Unlock()
+			return true
+		}
+		changed := r.lifecycleChanged
+		r.lifecycleOrderMu.Unlock()
+		select {
+		case <-changed:
+		case <-r.ctx.Done():
+			return false
+		}
+	}
+}
+
+func (r *Receiver) markLifecycleDone(sequence uint64) {
+	if sequence == 0 {
+		return
+	}
+	r.lifecycleOrderMu.Lock()
+	r.lifecycleDone = sequence
+	close(r.lifecycleChanged)
+	r.lifecycleChanged = make(chan struct{})
+	r.lifecycleOrderMu.Unlock()
 }
 
 func (r *Receiver) pumpSchedulerOutput(ctx context.Context, sched *Scheduler) {
@@ -380,12 +461,24 @@ func (r *Receiver) handleStreamClear() {
 	for {
 		select {
 		case clear := <-r.client.StreamClear:
+			if !r.waitForLifecycleTurn(clear.LifecycleSequence) {
+				return
+			}
 			log.Printf("Stream clear received for roles: %v", clear.Roles)
 			if len(clear.Roles) == 0 || containsRole(clear.Roles, "player") {
-				if sched := r.currentScheduler(); sched != nil {
+				r.streamMu.Lock()
+				r.streamGeneration++
+				generation := r.streamGeneration
+				sched := r.scheduler
+				r.streamMu.Unlock()
+				if sched != nil {
 					sched.Clear()
 				}
+				if r.config.OnStreamClear != nil {
+					r.config.OnStreamClear(generation)
+				}
 			}
+			r.markLifecycleDone(clear.LifecycleSequence)
 		case <-r.ctx.Done():
 			return
 		}
@@ -406,12 +499,29 @@ func (r *Receiver) handleStreamEnd() {
 	for {
 		select {
 		case end := <-r.client.StreamEnd:
+			if !r.waitForLifecycleTurn(end.LifecycleSequence) {
+				return
+			}
 			log.Printf("Stream end received for roles: %v", end.Roles)
 			if len(end.Roles) == 0 || containsRole(end.Roles, "player") {
-				if r.config.OnStreamEnd != nil {
+				r.streamMu.Lock()
+				sched := r.scheduler
+				generation := r.streamGeneration
+				r.streamMu.Unlock()
+				if !r.waitForAudioSequence(end.AfterAudioSequence) {
+					return
+				}
+				if sched != nil {
+					sched.EndStream(generation)
+				}
+				r.streamMu.Lock()
+				stillCurrent := r.streamGeneration == generation
+				r.streamMu.Unlock()
+				if stillCurrent && r.config.OnStreamEnd != nil {
 					r.config.OnStreamEnd()
 				}
 			}
+			r.markLifecycleDone(end.LifecycleSequence)
 		case <-r.ctx.Done():
 			return
 		}
@@ -582,8 +692,16 @@ func (r *Receiver) handleGroupUpdates() {
 				state := *update.PlaybackState
 				log.Printf("Group playback state: %s", state)
 				if state == "paused" || state == "stopped" {
-					if sched := r.currentScheduler(); sched != nil {
+					r.streamMu.Lock()
+					r.streamGeneration++
+					generation := r.streamGeneration
+					sched := r.scheduler
+					r.streamMu.Unlock()
+					if sched != nil {
 						sched.Clear()
+					}
+					if r.config.OnStreamClear != nil {
+						r.config.OnStreamClear(generation)
 					}
 				}
 			}

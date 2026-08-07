@@ -1,0 +1,770 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:,">
+  <title>sendspin-go 源码阅读笔记</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f5f8fb;
+      --surface: #ffffff;
+      --surface-soft: #edf3f7;
+      --text: #172132;
+      --muted: #5e6b7d;
+      --line: #ccd7e2;
+      --teal: #087f8c;
+      --teal-soft: #d9f3f4;
+      --blue: #2468a2;
+      --blue-soft: #dfedfa;
+      --green: #24764a;
+      --green-soft: #def3e7;
+      --orange: #a45c00;
+      --orange-soft: #fff0d8;
+      --purple: #7048a8;
+      --purple-soft: #eee6ff;
+      --red: #aa3c45;
+      --red-soft: #ffe4e7;
+      --code: #101824;
+      --code-text: #e7eef7;
+      --shadow: 0 8px 26px rgba(25, 43, 68, .08);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0e151e;
+        --surface: #17212d;
+        --surface-soft: #202d3b;
+        --text: #e7edf5;
+        --muted: #aeb9c8;
+        --line: #344457;
+        --teal: #65d5dd;
+        --teal-soft: #143b40;
+        --blue: #78baf0;
+        --blue-soft: #173650;
+        --green: #75d69e;
+        --green-soft: #183d2b;
+        --orange: #ffc273;
+        --orange-soft: #493117;
+        --purple: #c6a7f1;
+        --purple-soft: #352750;
+        --red: #ff9ba4;
+        --red-soft: #4a2026;
+        --code: #090f17;
+        --code-text: #e7eef7;
+        --shadow: none;
+      }
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font: 16px/1.72 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    a { color: var(--blue); text-decoration-thickness: 1px; text-underline-offset: 3px; }
+    code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    code { font-size: .91em; overflow-wrap: anywhere; word-break: break-word; }
+    .page { width: min(1190px, calc(100% - 32px)); margin: 0 auto; padding: 42px 0 80px; }
+    header.hero {
+      padding: 42px;
+      border: 1px solid var(--line);
+      border-radius: 20px;
+      background: linear-gradient(135deg, var(--surface), var(--surface-soft));
+      box-shadow: var(--shadow);
+    }
+    .eyebrow { color: var(--teal); font-weight: 750; letter-spacing: .08em; text-transform: uppercase; }
+    h1 { margin: 8px 0 12px; font-size: clamp(2rem, 5vw, 3.75rem); line-height: 1.12; letter-spacing: -.035em; }
+    h2 { margin: 0 0 16px; font-size: clamp(1.5rem, 3vw, 2.12rem); line-height: 1.2; }
+    h3 { margin: 26px 0 9px; font-size: 1.18rem; }
+    p { margin: 10px 0; }
+    .lead { max-width: 900px; margin: 0; color: var(--muted); font-size: 1.08rem; }
+    .meta { display: flex; flex-wrap: wrap; gap: 10px 24px; margin-top: 22px; color: var(--muted); font-size: .92rem; }
+    .layout { display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 28px; margin-top: 28px; align-items: start; }
+    nav {
+      position: sticky;
+      top: 18px;
+      padding: 20px;
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      background: var(--surface);
+    }
+    nav strong { display: block; margin-bottom: 10px; }
+    nav ol { margin: 0; padding-left: 22px; }
+    nav li { margin: 7px 0; color: var(--muted); }
+    main { min-width: 0; }
+    section {
+      margin-bottom: 28px;
+      padding: 30px;
+      border: 1px solid var(--line);
+      border-radius: 16px;
+      background: var(--surface);
+      box-shadow: var(--shadow);
+    }
+    .callout { margin: 18px 0; padding: 14px 16px; border-left: 4px solid var(--teal); background: var(--teal-soft); border-radius: 0 10px 10px 0; }
+    .callout.inference { border-color: var(--purple); background: var(--purple-soft); }
+    .callout.warning { border-color: var(--orange); background: var(--orange-soft); }
+    .callout.risk { border-color: var(--red); background: var(--red-soft); }
+    .label { font-weight: 750; }
+    .source { margin-top: 8px; color: var(--muted); font-size: .89rem; }
+    .source a { overflow-wrap: anywhere; word-break: break-word; }
+    .flow-list { counter-reset: flow; list-style: none; padding: 0; }
+    .flow-list li { counter-increment: flow; position: relative; padding: 0 0 18px 46px; }
+    .flow-list li::before {
+      content: counter(flow);
+      position: absolute; left: 0; top: 0; width: 30px; height: 30px;
+      display: grid; place-items: center; border-radius: 50%; color: white; background: var(--teal); font-weight: 700;
+    }
+    .flow-list li:not(:last-child)::after { content: ""; position: absolute; left: 14px; top: 32px; bottom: 2px; border-left: 2px solid var(--line); }
+    .svg-wrap { margin: 22px 0; overflow-x: auto; }
+    svg.diagram { display: block; width: 100%; min-width: 720px; height: auto; color: var(--text); }
+    svg .node { fill: var(--surface-soft); stroke: var(--line); stroke-width: 2; }
+    svg .server { fill: var(--blue-soft); stroke: var(--blue); stroke-width: 2; }
+    svg .client { fill: var(--green-soft); stroke: var(--green); stroke-width: 2; }
+    svg .sync { fill: var(--purple-soft); stroke: var(--purple); stroke-width: 2; }
+    svg .wire { fill: var(--teal-soft); stroke: var(--teal); stroke-width: 2; }
+    svg .warn { fill: var(--orange-soft); stroke: var(--orange); stroke-width: 2; }
+    svg text { fill: var(--text); font-family: system-ui, -apple-system, sans-serif; }
+    svg .muted { fill: var(--muted); }
+    svg .arrow { fill: none; stroke: var(--text); stroke-width: 2; marker-end: url(#arrow); }
+    svg .arrow-blue { fill: none; stroke: var(--blue); stroke-width: 2.4; marker-end: url(#arrow-blue); }
+    svg .arrow-green { fill: none; stroke: var(--green); stroke-width: 2.4; marker-end: url(#arrow-green); }
+    svg .arrow-purple { fill: none; stroke: var(--purple); stroke-width: 2.4; marker-end: url(#arrow-purple); }
+    svg .dash { stroke-dasharray: 7 5; }
+    pre { overflow-x: auto; padding: 18px; border-radius: 12px; background: var(--code); color: var(--code-text); line-height: 1.55; }
+    table { width: 100%; border-collapse: collapse; margin: 18px 0; }
+    th, td { padding: 11px 12px; border-bottom: 1px solid var(--line); vertical-align: top; text-align: left; }
+    th { background: var(--surface-soft); }
+    .formula { padding: 18px; text-align: center; border: 1px dashed var(--purple); border-radius: 12px; background: var(--purple-soft); font: 600 1.02rem/1.7 ui-monospace, monospace; }
+    .cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+    .glossary { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+    .card { padding: 16px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-soft); }
+    .card strong { display: block; margin-bottom: 5px; color: var(--teal); }
+    .tag { display: inline-block; margin: 2px 4px 2px 0; padding: 2px 8px; border: 1px solid var(--line); border-radius: 999px; background: var(--surface-soft); font-size: .84rem; }
+    footer { color: var(--muted); text-align: center; font-size: .9rem; }
+    @media (max-width: 900px) {
+      .layout { grid-template-columns: 1fr; }
+      nav { position: static; }
+      nav ol { columns: 2; }
+      .cards, .glossary { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 600px) {
+      .page { width: min(100% - 18px, 1190px); padding-top: 10px; }
+      header.hero, section { padding: 21px; border-radius: 12px; }
+      nav ol { columns: 1; }
+    }
+    @media print {
+      body { background: white; color: black; }
+      .page { width: 100%; padding: 0; }
+      nav { display: none; }
+      .layout { display: block; }
+      section, header.hero { box-shadow: none; break-inside: avoid; }
+      a { color: inherit; }
+    }
+  </style>
+</head>
+<body>
+<svg aria-hidden="true" width="0" height="0" style="position:absolute;overflow:hidden">
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0,0 L0,6 L9,3 z" fill="currentColor"/></marker>
+    <marker id="arrow-blue" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0,0 L0,6 L9,3 z" fill="var(--blue)"/></marker>
+    <marker id="arrow-green" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0,0 L0,6 L9,3 z" fill="var(--green)"/></marker>
+    <marker id="arrow-purple" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0,0 L0,6 L9,3 z" fill="var(--purple)"/></marker>
+  </defs>
+</svg>
+
+<div class="page">
+  <header class="hero">
+    <div class="eyebrow">Source reading notes · main</div>
+    <h1>sendspin-go 源码阅读笔记</h1>
+    <p class="lead">这份笔记面向没有音频背景的读者。先用“快递包裹、约定开箱时间、两只走得不一样快的手表”解释同步播放，再进入源码。目标是看懂：一首歌怎样从 Server 发给多台设备，以及为什么它们能尽量同时出声。</p>
+    <div class="meta">
+      <span>代码版本：<code>c61a40513249</code></span>
+      <span>描述版本：<code>v1.8.2-4-gc61a405</code></span>
+      <span>语言：Go</span>
+      <span>协议核心版本：<code>1</code> / <code>player@v1</code></span>
+      <span>阅读日期：2026-08-07</span>
+    </div>
+  </header>
+
+  <div class="layout">
+    <nav aria-label="目录">
+      <strong>推荐阅读顺序</strong>
+      <ol>
+        <li><a href="#primer">零基础术语速查</a></li>
+        <li><a href="#overview">README 与全局模型</a></li>
+        <li><a href="#entry">CLI 与目录边界</a></li>
+        <li><a href="#protocol">WebSocket 协议层</a></li>
+        <li><a href="#server">Server 生命周期</a></li>
+        <li><a href="#roles">Group 与 Role</a></li>
+        <li><a href="#stream">音频发送管线</a></li>
+        <li><a href="#receiver">Receiver 数据层</a></li>
+        <li><a href="#clock">时钟同步</a></li>
+        <li><a href="#scheduler">调度与硬件输出</a></li>
+        <li><a href="#example">完整同步播放例子</a></li>
+        <li><a href="#observations">实现观察与风险</a></li>
+      </ol>
+    </nav>
+
+    <main>
+      <section id="primer">
+        <h2>0. 阅读前先懂这些词</h2>
+        <p>不需要先学音频工程。把一段声音想成一长串数字，Server 把数字切成小包寄出去；Client 收到后先存起来，等约定的时间再交给喇叭。</p>
+
+        <div class="glossary">
+          <div class="card"><strong>PCM</strong>声音最直接的数字表示。可以想成“每隔极短时间记录一次空气振动大小”得到的一串数字。</div>
+          <div class="card"><strong>采样率</strong>每秒记录多少次。48 kHz 表示每秒 48,000 次。越高通常能表示越高的声音频率，但数据也更多。</div>
+          <div class="card"><strong>位深</strong>每次记录能分多细。16-bit、24-bit 类似尺子的刻度密度；24-bit 数字范围更大。</div>
+          <div class="card"><strong>声道</strong>独立的声音通道。双声道就是左声道和右声道。</div>
+          <div class="card"><strong>Codec</strong>音频的打包/压缩方法。PCM 基本不压缩；FLAC 无损压缩；Opus 压缩更强、网络占用更小。</div>
+          <div class="card"><strong>Chunk</strong>一小段音频。本项目通常每包 20 ms，也就是一秒钟拆成约 50 包。</div>
+          <div class="card"><strong>Buffer</strong>缓冲区，像候车室。先让一批音频包在里面等待，可抵抗 Wi-Fi 忽快忽慢。</div>
+          <div class="card"><strong>Timestamp</strong>时间标签。它不是“什么时候收到”，而是 Server 指定的“应该什么时候播放”。</div>
+          <div class="card"><strong>时钟偏移</strong>两台设备的表显示不同。例如 Server 显示 10 秒时，Client 的表可能显示 1,700,000,000 秒。</div>
+          <div class="card"><strong>时钟漂移</strong>两只表走速不完全相同。即使现在对准了，过一小时也可能又差一点。</div>
+          <div class="card"><strong>Kalman 滤波（卡尔曼滤波）</strong>一种从“不完全准确的测量”中猜出真实状态的方法。它先根据过去预测，再参考新测量修正预测。这里过滤的是网络测量误差，不是在过滤声音杂音。</div>
+          <div class="card"><strong>单调时钟</strong>只关心“从启动到现在过了多久”的时钟，不会因为修改系统日期突然跳变。</div>
+          <div class="card"><strong>goroutine / channel</strong>Go 的轻量并发任务和任务间队列。可简单理解成多个工作人员通过传送带交换消息。</div>
+        </div>
+
+        <div class="callout">
+          <span class="label">全文最重要的类比：</span>Server 像指挥，给每个音频包写上“指挥时钟 12.5 秒时演奏”。不同 Client 的手表显示不同，因此先要学会把“指挥的 12.5 秒”换算成“我自己的几点几分”。
+        </div>
+      </section>
+
+      <section id="overview">
+        <h2>1. README：先抓住系统的三个不变量</h2>
+        <p><strong>先说人话：</strong>Server 负责切歌、打包和写播放时间；Receiver 负责收包、对表、解压和排队；Player 负责把排好队的数字送给声卡。<code>sendspin-go</code> 同时提供这三部分。</p>
+        <p>对应到源码，项目被分成原始 WebSocket 协议、负责校时/解码/调度的 <code>Receiver</code>、负责硬件播放的 <code>Player</code>。Server 侧则围绕 <code>AudioSource</code>、<code>Group</code>、<code>GroupRole</code> 和每连接一个 <code>ServerClient</code> 展开。</p>
+
+        <div class="cards">
+          <div class="card"><strong>统一时间轴</strong>Server 使用启动后的单调微秒时钟；每个音频块携带未来的播放时间。</div>
+          <div class="card"><strong>每客户端协商</strong>同一份 PCM 源可以为不同客户端分别选择 PCM、FLAC 或 Opus。</div>
+          <div class="card"><strong>传输与播放解耦</strong><code>Receiver</code> 输出已解码、已调度的 PCM；<code>Player</code> 只是默认硬件输出适配器。</div>
+        </div>
+
+        <div class="svg-wrap">
+          <svg class="diagram" viewBox="0 0 1080 430" role="img" aria-labelledby="arch-title arch-desc">
+            <title id="arch-title">sendspin-go 总体架构</title>
+            <desc id="arch-desc">音源进入 Server，经角色协商、编码和 WebSocket 发送到 Receiver，再经协议解析、时钟同步、解码、调度和 Player 输出到声卡。</desc>
+            <rect class="node" x="20" y="145" width="145" height="84" rx="12"/>
+            <text x="92" y="178" text-anchor="middle" font-size="17" font-weight="700">AudioSource</text>
+            <text class="muted" x="92" y="204" text-anchor="middle" font-size="13">MP3 / FLAC / HLS</text>
+
+            <rect class="server" x="205" y="60" width="330" height="255" rx="18"/>
+            <text x="370" y="91" text-anchor="middle" font-size="19" font-weight="700">Server</text>
+            <rect class="node" x="230" y="112" width="130" height="66" rx="10"/>
+            <text x="295" y="139" text-anchor="middle" font-size="15" font-weight="700">Group</text>
+            <text class="muted" x="295" y="160" text-anchor="middle" font-size="12">event bus</text>
+            <rect class="node" x="382" y="112" width="128" height="66" rx="10"/>
+            <text x="446" y="138" text-anchor="middle" font-size="14" font-weight="700">PlayerRole</text>
+            <text class="muted" x="446" y="159" text-anchor="middle" font-size="12">codec negotiation</text>
+            <rect class="node" x="230" y="207" width="280" height="72" rx="10"/>
+            <text x="370" y="235" text-anchor="middle" font-size="15" font-weight="700">20 ms tick → encode per client</text>
+            <text class="muted" x="370" y="259" text-anchor="middle" font-size="12">timestamp = serverNow + 500 ms</text>
+
+            <rect class="wire" x="580" y="126" width="150" height="122" rx="14"/>
+            <text x="655" y="158" text-anchor="middle" font-size="16" font-weight="700">WebSocket</text>
+            <text class="muted" x="655" y="184" text-anchor="middle" font-size="12">JSON control</text>
+            <text class="muted" x="655" y="205" text-anchor="middle" font-size="12">binary audio</text>
+            <text class="muted" x="655" y="226" text-anchor="middle" font-size="12">mDNS discovery</text>
+
+            <rect class="client" x="775" y="45" width="280" height="330" rx="18"/>
+            <text x="915" y="77" text-anchor="middle" font-size="19" font-weight="700">Player side</text>
+            <rect class="node" x="802" y="99" width="226" height="55" rx="10"/>
+            <text x="915" y="132" text-anchor="middle" font-size="15" font-weight="700">protocol.Client</text>
+            <rect class="sync" x="802" y="174" width="106" height="67" rx="10"/>
+            <text x="855" y="202" text-anchor="middle" font-size="14" font-weight="700">ClockSync</text>
+            <text class="muted" x="855" y="222" text-anchor="middle" font-size="11">Kalman filter</text>
+            <rect class="node" x="922" y="174" width="106" height="67" rx="10"/>
+            <text x="975" y="202" text-anchor="middle" font-size="14" font-weight="700">Decoder</text>
+            <text class="muted" x="975" y="222" text-anchor="middle" font-size="11">PCM/FLAC/Opus</text>
+            <rect class="node" x="802" y="261" width="106" height="67" rx="10"/>
+            <text x="855" y="289" text-anchor="middle" font-size="14" font-weight="700">Scheduler</text>
+            <text class="muted" x="855" y="309" text-anchor="middle" font-size="11">priority queue</text>
+            <rect class="node" x="922" y="261" width="106" height="67" rx="10"/>
+            <text x="975" y="289" text-anchor="middle" font-size="14" font-weight="700">Malgo</text>
+            <text class="muted" x="975" y="309" text-anchor="middle" font-size="11">ring + callback</text>
+
+            <path class="arrow-blue" d="M165 187 H205"/>
+            <path class="arrow-blue" d="M535 187 H580"/>
+            <path class="arrow-green" d="M730 187 H775"/>
+            <path class="arrow" d="M908 207 H922"/>
+            <path class="arrow" d="M855 241 V261"/>
+            <path class="arrow" d="M975 241 V261"/>
+            <path class="arrow" d="M908 294 H922"/>
+          </svg>
+        </div>
+
+        <div class="callout">
+          <span class="label">推荐起点：</span>先读 README 的 High-level API，再读架构设计文档对三层边界的解释；随后才进入具体 goroutine。这样不会把 <code>Player</code> 误认为协议核心。
+          <div class="source"><a href="../README.md">README.md</a> · <a href="2026-04-12-layered-architecture-design.md">docs/2026-04-12-layered-architecture-design.md:7–17</a></div>
+        </div>
+      </section>
+
+      <section id="entry">
+        <h2>2. CLI 与目录：先看装配，再看零件</h2>
+        <p><strong>先说人话：</strong>两个 <code>main.go</code> 像电器的开关和接线说明，真正完成工作的零件在 <code>pkg/</code> 下面。先看入口怎样把零件接起来，再进入零件内部。</p>
+        <p>仓库有两个可执行入口：根目录的 <code>main.go</code> 是 Player，<code>cmd/sendspin-server/main.go</code> 是 Server。二者都尽量保持“薄”：负责读取配置、局域网发现、终端界面和退出信号，然后把工作交给 <code>pkg/sendspin</code>。</p>
+
+        <table>
+          <thead><tr><th>路径</th><th>职责</th><th>建议关注</th></tr></thead>
+          <tbody>
+            <tr><td><code>main.go</code></td><td>Player CLI 装配</td><td>mDNS 或手工地址、ClientID、PlayerConfig、重连</td></tr>
+            <tr><td><code>cmd/sendspin-server/main.go</code></td><td>Server CLI 装配</td><td>AudioSource 创建、ServerConfig、TUI、退出顺序</td></tr>
+            <tr><td><code>pkg/sendspin</code></td><td>高层领域 API</td><td>Server、Receiver、Player、Group、Role、Scheduler</td></tr>
+            <tr><td><code>pkg/protocol</code></td><td>线协议</td><td>消息结构、握手、WebSocket 读写和分流</td></tr>
+            <tr><td><code>pkg/sync</code></td><td>时间域转换</td><td>NTP 四时间戳与二维 Kalman filter</td></tr>
+            <tr><td><code>pkg/audio</code></td><td>PCM、codec、重采样、输出</td><td>Decoder/Encoder、Malgo ring buffer</td></tr>
+            <tr><td><code>pkg/discovery</code></td><td>局域网发现</td><td><code>_sendspin-server._tcp</code> 与 <code>_sendspin._tcp</code></td></tr>
+            <tr><td><code>internal/server</code></td><td>Server CLI 私有能力</td><td>文件/HTTP/HLS 音源和 TUI</td></tr>
+          </tbody>
+        </table>
+
+        <ol class="flow-list">
+          <li><strong>读最小示例：</strong><code>examples/basic-server</code> 和 <code>examples/basic-player</code> 展示 API 的最短路径。</li>
+          <li><strong>读 CLI：</strong>理解真实运行时额外增加的配置、发现、设备探测和重连。</li>
+          <li><strong>再进入库：</strong>Server 从 <code>NewServer</code> 开始，Player 从 <code>NewPlayer → Connect → buildReceiver</code> 开始。</li>
+        </ol>
+
+        <div class="source"><a href="../examples/basic-server/main.go">examples/basic-server/main.go</a> · <a href="../examples/basic-player/main.go">examples/basic-player/main.go</a> · <a href="../cmd/sendspin-server/main.go">cmd/sendspin-server/main.go:32–178</a> · <a href="../main.go">main.go:151–299</a></div>
+      </section>
+
+      <section id="protocol">
+        <h2>3. 协议层：一条 WebSocket，两种帧</h2>
+        <p><strong>先说人话：</strong>同一条网络连接里既传“说明书”，也传“货物”。JSON 文本像说明书，告诉对方格式、音量和时间；二进制帧像货物，装着真正的音频数字。</p>
+        <p>Sendspin 在同一个 WebSocket 连接上复用控制消息和音频数据。JSON 文本帧统一使用 <code>{"type": ..., "payload": ...}</code>；音频、封面等频繁而且体积较大的数据使用二进制帧。</p>
+
+        <div class="svg-wrap">
+          <svg class="diagram" viewBox="0 0 1040 350" role="img" aria-labelledby="wire-title wire-desc">
+            <title id="wire-title">Sendspin WebSocket 帧结构</title>
+            <desc id="wire-desc">JSON 文本帧承载握手、校时和流控制；二进制帧由一字节类型、八字节大端微秒时间戳和负载组成。</desc>
+            <rect class="wire" x="30" y="45" width="460" height="250" rx="16"/>
+            <text x="260" y="79" text-anchor="middle" font-size="18" font-weight="700">WebSocket Text Frame</text>
+            <rect class="node" x="65" y="110" width="390" height="82" rx="10"/>
+            <text x="260" y="142" text-anchor="middle" font-size="15" font-weight="700">{"type": "client/time", "payload": {...}}</text>
+            <text class="muted" x="260" y="168" text-anchor="middle" font-size="13">握手 / 校时 / 状态 / 控制 / stream 生命周期</text>
+            <text x="80" y="225" font-size="13">client/hello → server/hello</text>
+            <text x="80" y="249" font-size="13">client/time ↔ server/time</text>
+            <text x="80" y="273" font-size="13">stream/start · clear · end</text>
+
+            <rect class="server" x="550" y="45" width="460" height="250" rx="16"/>
+            <text x="780" y="79" text-anchor="middle" font-size="18" font-weight="700">WebSocket Binary Frame</text>
+            <rect class="warn" x="585" y="116" width="92" height="72" rx="8"/>
+            <text x="631" y="145" text-anchor="middle" font-size="14" font-weight="700">1 byte</text>
+            <text class="muted" x="631" y="168" text-anchor="middle" font-size="12">type = 4</text>
+            <rect class="sync" x="677" y="116" width="160" height="72" rx="8"/>
+            <text x="757" y="145" text-anchor="middle" font-size="14" font-weight="700">8 bytes BE</text>
+            <text class="muted" x="757" y="168" text-anchor="middle" font-size="12">server timestamp µs</text>
+            <rect class="node" x="837" y="116" width="138" height="72" rx="8"/>
+            <text x="906" y="145" text-anchor="middle" font-size="14" font-weight="700">N bytes</text>
+            <text class="muted" x="906" y="168" text-anchor="middle" font-size="12">encoded audio</text>
+            <text x="585" y="228" font-size="13">type 4：player audio chunk</text>
+            <text x="585" y="252" font-size="13">type 8–11：artwork channel 0–3</text>
+            <text x="585" y="276" font-size="13">header 固定 9 bytes</text>
+          </svg>
+        </div>
+
+        <h3>握手顺序</h3>
+        <ol class="flow-list">
+          <li>Client 连接 <code>ws://host:8927/sendspin</code>。</li>
+          <li>第一条消息必须是 <code>client/hello</code>，携带持久 ClientID、角色和支持格式列表。</li>
+          <li>Server 激活每个 role family 的第一个兼容版本，并返回 <code>server/hello</code>。</li>
+          <li>Client 立即发送初始 <code>client/state</code>，然后协议读循环开始把消息分流到各 channel。</li>
+        </ol>
+
+        <div class="callout">
+          <span class="label">代码事实：</span><code>protocol.Client</code> 是低层连接对象。它不解码音频，也不决定何时播放；它只完成握手、心跳、帧解析，并把事件放进 <code>AudioChunks</code>、<code>TimeSyncResp</code>、<code>StreamStart</code> 等 channel。
+          <div class="source"><a href="../pkg/protocol/client.go">pkg/protocol/client.go:74–151, 154–217, 256–339, 418–584</a> · <a href="../pkg/protocol/messages.go">pkg/protocol/messages.go:7–76</a></div>
+        </div>
+      </section>
+
+      <section id="server">
+        <h2>4. Server：一个时钟、一个默认 Group、多个 ServerClient</h2>
+        <p><strong>先说人话：</strong>Server 是总指挥。它只有一只公共表；每连接一台音箱，就给这台音箱建一份档案，记录它支持什么格式、音量多少、还有多少缓冲空间。</p>
+        <p><code>NewServer</code> 生成 server UUID，记录单调时钟起点 <code>clockStart</code>，创建唯一默认 Group，并注册 metadata 与 player 两个 GroupRole。当前实现明确只有一个隐式 Group，多 Group 被留给后续版本。</p>
+
+        <table>
+          <thead><tr><th>对象</th><th>生命周期</th><th>拥有的状态</th></tr></thead>
+          <tbody>
+            <tr><td><code>Server</code></td><td>进程级</td><td>单调时钟原点、AudioSource、client map、HTTP/mDNS、默认 Group</td></tr>
+            <tr><td><code>Group</code></td><td>Server 级</td><td>client 集合、播放状态、事件订阅者、角色处理器</td></tr>
+            <tr><td><code>ServerClient</code></td><td>WebSocket 连接级</td><td>角色、能力、codec、encoder、resampler、buffer tracker、发送队列</td></tr>
+          </tbody>
+        </table>
+
+        <ol class="flow-list">
+          <li><code>Start</code> 可启动 server mDNS 广告，也可反向浏览客户端并主动拨号。</li>
+          <li>注册 <code>/sendspin</code>，并启动独立的 <code>streamAudio</code> 20 ms tick goroutine。</li>
+          <li>每条 WebSocket 连接先同步读取并校验 <code>client/hello</code>。</li>
+          <li>创建 <code>ServerClient</code>，加入全局 client map，返回 <code>server/hello</code>，启动单写者 goroutine。</li>
+          <li>把 Client 加入 Group；Group 先发送 <code>group/update</code>，再发布 <code>ClientJoinedEvent</code>。</li>
+          <li>连接读循环处理 <code>client/time</code>、<code>client/state</code>、<code>client/command</code> 和 <code>client/goodbye</code>。</li>
+        </ol>
+
+        <div class="callout warning">
+          <span class="label">并发规则：</span>所有 WebSocket 输出都经过每客户端容量为 100 的 <code>sendChan</code> 和唯一 writer goroutine。入队是非阻塞的；队列满时控制消息或音频块会返回错误，而不是拖慢全局音频 tick。
+          <div class="source"><a href="../pkg/sendspin/server_client.go">pkg/sendspin/server_client.go:77–111</a> · <a href="../pkg/sendspin/server.go">pkg/sendspin/server.go:460–495</a></div>
+        </div>
+
+        <div class="source"><a href="../pkg/sendspin/server.go">pkg/sendspin/server.go:90–147, 150–270, 321–457</a></div>
+      </section>
+
+      <section id="roles">
+        <h2>5. Group 与 Role：控制面的扩展缝</h2>
+        <p><strong>先说人话：</strong>Group 像一个房间名单，Role 像不同岗位：播放岗位管音频格式，元数据岗位管歌名和歌手，控制岗位管播放/暂停。这样新增岗位时，不必把所有逻辑塞进 Server。</p>
+        <p>Group 不直接理解 codec 或 metadata。它维护 client 集合和低频事件队列；每个 role family 通过 <code>GroupRole</code> 插入自己的行为。</p>
+
+        <pre><code>type GroupRole interface {
+    Role() string
+    OnClientJoin(c *ServerClient)
+    OnClientLeave(id string, name string)
+}
+
+// 可选扩展
+type MessageHandler interface { HandleMessage(...) error }
+type PlaybackStateChangedHandler interface { OnPlaybackStateChanged(...) }</code></pre>
+
+        <table>
+          <thead><tr><th>Role</th><th>加入客户端时</th><th>后续职责</th></tr></thead>
+          <tbody>
+            <tr><td><code>PlayerGroupRole</code></td><td>扫描客户端格式偏好，建立 per-client encoder/resampler，发送 <code>stream/start</code></td><td>实际音频发送仍由 Server tick 完成</td></tr>
+            <tr><td><code>MetadataGroupRole</code></td><td>向 metadata client 发送当前 <code>server/state</code></td><td>播放恢复或外部调用时广播 metadata</td></tr>
+            <tr><td><code>ControllerGroupRole</code></td><td>发送控制状态</td><td>处理角色键控的 <code>client/command</code></td></tr>
+          </tbody>
+        </table>
+
+        <div class="callout inference">
+          <span class="label">设计含义：</span>这是仓库最值得复用的模块边界。增加 artwork、visualizer 或自定义控制能力时，应优先新增 Role，而不是继续扩大 <code>Server.handleClientMessage</code>。音频热路径没有进入事件总线，避免了把 50 Hz × N 客户端的数据流混入低频控制事件。
+          <div class="source"><a href="../pkg/sendspin/group.go">pkg/sendspin/group.go:82–107, 168–249</a> · <a href="../pkg/sendspin/group_role.go">pkg/sendspin/group_role.go:10–38, 40–138</a></div>
+        </div>
+      </section>
+
+      <section id="stream">
+        <h2>6. Server 音频管线：20 ms 一次，提前 500 ms</h2>
+        <p><strong>先说人话：</strong>Server 每 20 ms 剪下一小段声音，但不会要求音箱立刻播放。它通常提前约 500 ms 寄出，并在包裹上写好未来的播放时间，给 Wi-Fi 抖动和解码留出余量。</p>
+        <p><code>streamAudio</code> 每 20 ms 调用一次 <code>generateAndSendChunk</code>。每次只从 AudioSource 读取一份 PCM，但随后为每个客户端独立压缩和控制发送速度。</p>
+
+        <div class="formula">chunkSamples = sampleRate × 20 / 1000<br>playbackTimestamp = serverMonotonicNow + 500,000 µs</div>
+
+        <div class="svg-wrap">
+          <svg class="diagram" viewBox="0 0 1060 410" role="img" aria-labelledby="stream-title stream-desc">
+            <title id="stream-title">Server 每个 tick 的音频处理</title>
+            <desc id="stream-desc">Server 从单一音源读取20毫秒PCM，然后针对不同客户端分别编码，附加同一播放时间戳，通过各自队列发送。</desc>
+            <rect class="node" x="28" y="154" width="160" height="80" rx="12"/>
+            <text x="108" y="184" text-anchor="middle" font-size="16" font-weight="700">AudioSource.Read</text>
+            <text class="muted" x="108" y="210" text-anchor="middle" font-size="13">one PCM chunk</text>
+            <rect class="server" x="232" y="130" width="190" height="128" rx="14"/>
+            <text x="327" y="164" text-anchor="middle" font-size="16" font-weight="700">Timestamp</text>
+            <text class="muted" x="327" y="190" text-anchor="middle" font-size="13">fresh monotonic now</text>
+            <text class="muted" x="327" y="215" text-anchor="middle" font-size="13">+ 500 ms</text>
+            <text class="muted" x="327" y="239" text-anchor="middle" font-size="12">shared by this tick</text>
+
+            <rect class="client" x="490" y="35" width="210" height="90" rx="12"/>
+            <text x="595" y="66" text-anchor="middle" font-size="15" font-weight="700">Client A · PCM</text>
+            <text class="muted" x="595" y="91" text-anchor="middle" font-size="12">native rate / 24-bit</text>
+            <rect class="client" x="490" y="160" width="210" height="90" rx="12"/>
+            <text x="595" y="191" text-anchor="middle" font-size="15" font-weight="700">Client B · FLAC</text>
+            <text class="muted" x="595" y="216" text-anchor="middle" font-size="12">per-client encoder</text>
+            <rect class="client" x="490" y="285" width="210" height="90" rx="12"/>
+            <text x="595" y="316" text-anchor="middle" font-size="15" font-weight="700">Client C · Opus</text>
+            <text class="muted" x="595" y="341" text-anchor="middle" font-size="12">resample → 48k/16</text>
+
+            <rect class="wire" x="770" y="35" width="250" height="90" rx="12"/>
+            <text x="895" y="67" text-anchor="middle" font-size="14" font-weight="700">type 4 + timestamp + PCM</text>
+            <text class="muted" x="895" y="92" text-anchor="middle" font-size="12">BufferTracker → sendChan</text>
+            <rect class="wire" x="770" y="160" width="250" height="90" rx="12"/>
+            <text x="895" y="192" text-anchor="middle" font-size="14" font-weight="700">type 4 + timestamp + FLAC</text>
+            <text class="muted" x="895" y="217" text-anchor="middle" font-size="12">same target time</text>
+            <rect class="wire" x="770" y="285" width="250" height="90" rx="12"/>
+            <text x="895" y="317" text-anchor="middle" font-size="14" font-weight="700">type 4 + timestamp + Opus</text>
+            <text class="muted" x="895" y="342" text-anchor="middle" font-size="12">same target time</text>
+
+            <path class="arrow-blue" d="M188 194 H232"/>
+            <path class="arrow-blue" d="M422 194 C455 194 452 80 490 80"/>
+            <path class="arrow-blue" d="M422 194 H490"/>
+            <path class="arrow-blue" d="M422 194 C455 194 452 330 490 330"/>
+            <path class="arrow-green" d="M700 80 H770"/>
+            <path class="arrow-green" d="M700 205 H770"/>
+            <path class="arrow-green" d="M700 330 H770"/>
+          </svg>
+        </div>
+
+        <h3>为何时间戳每 tick 从时钟重新采样</h3>
+        <p>代码特意没有使用 <code>pending += 20ms</code>。这样 Go ticker 的调度迟滞不会累积成协议时间轴漂移；同时 20 ms 在 44.1k、48k、88.2k、96k 等采样率下都能得到整数帧数。</p>
+
+        <h3>BufferTracker 的作用</h3>
+        <p>Server 根据客户端声明的 <code>buffer_capacity</code> 估计“已寄出但尚未播放”的音频有多少。每次发送前，先删掉理论上已经播放完的记录，再判断候车室是否还有空间。这是 Server 防止寄得太快的机制，不是 Client 自己抵抗网络抖动的缓冲区。</p>
+
+        <div class="source"><a href="../pkg/sendspin/constants.go">pkg/sendspin/constants.go:19–25</a> · <a href="../pkg/sendspin/server_stream.go">pkg/sendspin/server_stream.go:13–144, 163–201</a> · <a href="../pkg/sendspin/buffer_tracker.go">pkg/sendspin/buffer_tracker.go:18–95</a></div>
+      </section>
+
+      <section id="receiver">
+        <h2>7. Receiver：协议与硬件之间的核心层</h2>
+        <p><strong>先说人话：</strong>Receiver 是收货、对表、拆包和排队的工作人员。它不负责真正推动喇叭，只把已经准备好的声音交给下一层。</p>
+        <p><code>Receiver</code> 是理解 Player 的最佳入口。它把一条协议连接变成一个 <code>&lt;-chan audio.Buffer</code>：输出的 Buffer 已解压成 PCM 数字，并带有服务器时间戳和换算后的本地播放时间 <code>PlayAt</code>。</p>
+
+        <ol class="flow-list">
+          <li><code>Connect</code> 根据 codec 偏好与声卡上限构建 <code>supported_formats</code>。</li>
+          <li>创建 <code>protocol.Client</code>，握手后立即执行 8 次校时采样。</li>
+          <li>启动消息处理 goroutine：stream start/clear/end、audio、metadata、group update、持续校时和断线监视。</li>
+          <li>收到 <code>stream/start</code> 后创建 Decoder、Scheduler，并通知 Player 打开对应格式的输出设备。</li>
+          <li>收到二进制音频后解码为 PCM，包装成 <code>audio.Buffer</code>，交给 Scheduler。</li>
+          <li>Scheduler 到期输出的 Buffer 被泵入 Receiver.Output；Player 消费并写入硬件 backend。</li>
+        </ol>
+
+        <pre><code>protocol.Client
+    ├── StreamStart  ──→ Decoder + Scheduler
+    ├── AudioChunks ──→ Decode ──→ Scheduler.Schedule
+    ├── TimeSyncResp ─→ ClockSync
+    ├── ServerState ──→ timestamped metadata
+    └── GroupUpdate ──→ group/playback state
+
+Scheduler.Output ──→ Receiver.Output ──→ Player.consumeAudio ──→ output.Write</code></pre>
+
+        <div class="callout">
+          <span class="label">可嵌入点：</span>如果目标是 ESP32、专用 DSP 或自定义 I2S 输出，概念上应复用/移植 Receiver 这一层并替换 <code>output.Output</code>，而不是照搬桌面 CLI 和 Malgo。
+          <div class="source"><a href="../pkg/sendspin/receiver.go">pkg/sendspin/receiver.go:64–145, 168–237, 239–377</a> · <a href="../pkg/sendspin/player.go">pkg/sendspin/player.go:153–223, 394–455</a></div>
+        </div>
+      </section>
+
+      <section id="clock">
+        <h2>8. 时钟同步：四时间戳与二维 Kalman filter</h2>
+        <p><strong>先说人话：</strong>Client 给 Server 发一句“我在 T1 发出”，Server 回答“我在 T2 收到、T3 发回”，Client 在 T4 收到。来回多测几次，就能估计网络路上花了多久，以及两只表大约差多少。</p>
+        <p>Server 的时间是“进程启动后的微秒数”，Client 的时间是 Unix 微秒。它们的数字看起来可以相差巨大，但没有关系。四时间戳交换会估计两只表的差值，Kalman filter 则像一个会过滤偶发网络堵车、并观察两只表走速差异的平滑器。</p>
+
+        <div class="callout">
+          <span class="label">Kalman 滤波到底是什么？</span>想象你隔着一条拥堵程度不断变化的公路，反复询问朋友“你那边几点了”。每次回答在路上耽搁的时间不同，所以算出的时差会一会儿大、一会儿小。Kalman 滤波不会盲信某一次结果，也不会只做简单平均；它会把“根据过去推测的结果”和“这次新测量”按可信程度合在一起。
+        </div>
+
+        <div class="cards">
+          <div class="card"><strong>① 先预测</strong>根据上一次的时钟偏移和漂移速度，猜测现在两只表应该相差多少。</div>
+          <div class="card"><strong>② 再测量</strong>使用 T1～T4 算出本次时钟偏移，并用网络往返时间判断这次测量可能有多大误差。</div>
+          <div class="card"><strong>③ 按可信度融合</strong>网络很通畅时更相信新测量；网络很拥堵、误差可能很大时更多保留原来的预测。</div>
+          <div class="card"><strong>④ 记住新趋势</strong>得到新的偏移和漂移速度，供下一次预测使用。这样在两次校时之间也能继续估算。</div>
+        </div>
+
+        <p><strong>“二维”并不是二维空间。</strong>它只是说滤波器同时维护两个数字：第一维是<strong>偏移</strong>，即现在相差多少；第二维是<strong>漂移</strong>，即这个差值每秒增加或减少多少。举例来说，当前 Client 比 Server 慢 3 ms，而且每秒还会再慢 10 µs，这两个数字合起来就能预测几秒后的时差。</p>
+
+        <div class="svg-wrap">
+          <svg class="diagram" viewBox="0 0 1040 420" role="img" aria-labelledby="sync-title sync-desc">
+            <title id="sync-title">四时间戳同步</title>
+            <desc id="sync-desc">客户端在T1发送请求，服务器T2接收T3发送，客户端T4接收，据此计算往返时延和时钟偏移。</desc>
+            <rect class="client" x="70" y="35" width="250" height="60" rx="12"/>
+            <text x="195" y="72" text-anchor="middle" font-size="17" font-weight="700">Client clock · Unix µs</text>
+            <rect class="server" x="720" y="35" width="250" height="60" rx="12"/>
+            <text x="845" y="72" text-anchor="middle" font-size="17" font-weight="700">Server monotonic µs</text>
+            <line x1="195" y1="105" x2="195" y2="350" stroke="var(--green)" stroke-width="3"/>
+            <line x1="845" y1="105" x2="845" y2="350" stroke="var(--blue)" stroke-width="3"/>
+            <circle cx="195" cy="145" r="7" fill="var(--green)"/>
+            <text x="105" y="150" font-size="14" font-weight="700">T1 send</text>
+            <path class="arrow-green" d="M202 145 L838 205"/>
+            <text x="455" y="157" font-size="13">client/time {client_transmitted: T1}</text>
+            <circle cx="845" cy="205" r="7" fill="var(--blue)"/>
+            <text x="865" y="210" font-size="14" font-weight="700">T2 recv</text>
+            <circle cx="845" cy="245" r="7" fill="var(--blue)"/>
+            <text x="865" y="250" font-size="14" font-weight="700">T3 send</text>
+            <path class="arrow-blue" d="M838 245 L202 305"/>
+            <text x="435" y="278" font-size="13">server/time {T1, T2, T3}</text>
+            <circle cx="195" cy="305" r="7" fill="var(--green)"/>
+            <text x="105" y="310" font-size="14" font-weight="700">T4 recv</text>
+            <rect class="sync" x="325" y="335" width="390" height="66" rx="12"/>
+            <text x="520" y="362" text-anchor="middle" font-size="14" font-weight="700">8-sample burst → choose minimum RTT sample</text>
+            <text class="muted" x="520" y="384" text-anchor="middle" font-size="12">feed offset + uncertainty into TimeFilter</text>
+          </svg>
+        </div>
+
+        <div class="formula">RTT = (T4 − T1) − (T3 − T2)<br>offset = ((T2 − T1) + (T3 − T4)) / 2<br>maxError = RTT / 2</div>
+
+        <p>Client 每 10 秒快速测量 8 次，只选择来回最快、最不像“路上堵车”的一次。<code>TimeFilter</code> 同时记住“现在大约差多少”和“差距正在以多快速度变化”。技术上它是二维 Kalman filter；第一次阅读时，只需把它理解成一个比简单平均更聪明的对表器。</p>
+
+        <div class="callout inference">
+          <span class="label">关键区分：</span>这里估计的是“协议时间映射中的时钟漂移”，它让未来的服务器时间戳能更准确地转换为本地时间。它不等同于对声卡采样时钟做自适应重采样。
+          <div class="source"><a href="../pkg/sendspin/receiver.go">pkg/sendspin/receiver.go:613–685</a> · <a href="../pkg/sync/clock.go">pkg/sync/clock.go:61–87, 107–131</a> · <a href="../pkg/sync/timefilter.go">pkg/sync/timefilter.go:89–192</a></div>
+        </div>
+      </section>
+
+      <section id="scheduler">
+        <h2>9. Scheduler 与 Output：从“目标时刻”到真实出声</h2>
+        <p><strong>先说人话：</strong>Scheduler 像按演出时间排序的候场队列。时间还早就继续等；已经迟到太多就丢掉；接近目标时间就交给声卡。</p>
+        <p><code>Scheduler.Schedule</code> 把服务器时间戳转换成本机时间，加上固定硬件延迟补偿后放入按时间排序的队列。启动时先累计 <code>bufferMs / 20ms</code> 个块；之后每 10 ms 检查最早应该播放的那个块。</p>
+
+        <table>
+          <thead><tr><th>与目标时刻的差</th><th>行为</th></tr></thead>
+          <tbody>
+            <tr><td>早于 50 ms 以上</td><td>继续留在优先队列</td></tr>
+            <tr><td>晚于 50 ms 以上</td><td>丢弃，避免播放明显过时的音频</td></tr>
+            <tr><td>位于 ±50 ms 窗口</td><td>交给 Receiver.Output，再写入 Malgo ring buffer</td></tr>
+          </tbody>
+        </table>
+
+        <p>默认输出 <code>Malgo</code> 打开 20 ms 声卡 period，并创建 80 ms ring buffer。应用 goroutine 往 ring 写 PCM；实时声卡 callback 定期读取，不足部分补零。</p>
+
+        <div class="callout warning">
+          <span class="label">不要误读：</span><code>PlayAt</code> 并没有直接传给声卡 API。Scheduler 只决定何时把一个块释放到软件 ring buffer，最终出声仍受 ring 深度、声卡 period 和硬件延迟影响；<code>static_delay_ms</code> 用于校准固定差值。
+          <div class="source"><a href="../pkg/sendspin/scheduler.go">pkg/sendspin/scheduler.go:44–103, 105–165</a> · <a href="../pkg/audio/output/malgo.go">pkg/audio/output/malgo.go:216–348, 351–410</a></div>
+        </div>
+      </section>
+
+      <section id="example">
+        <h2>10. 完整例子：Server 到两个 Client 的同步播放</h2>
+        <p>现在把前面的零件串起来。假设 Server 播放 48 kHz 双声道音乐；客厅 A 使用不压缩的 PCM，厨房 B 使用更省网络的 Opus。两包数据大小不同、到达时间也不同，但包裹上写的是同一个播放时间。</p>
+
+        <ol class="flow-list">
+          <li><strong>发现与连接。</strong>A、B 通过 mDNS 找到 Server，连接 <code>/sendspin</code>，各自发送 <code>client/hello</code>。A 把 PCM 放在格式列表首位；B 把 Opus 放在首位。</li>
+          <li><strong>角色与格式协商。</strong>Server 返回 <code>server/hello</code>，Group 发布 join 事件。PlayerRole 为 A 选择 48k/24-bit PCM，为 B 创建 48k/16-bit Opus encoder，然后分别发送 <code>stream/start</code>。</li>
+          <li><strong>初始校时。</strong>A、B 各快速对表 8 次。它们最后得到的时钟差可能是非常大的数字，因为 Server 从进程启动算时间，而 Client 使用日期时间；绝对值不重要，重要的是能稳定换算。</li>
+          <li><strong>Server 生成块。</strong>某次 tick 的 server monotonic time 为 <code>12,000,000 µs</code>，因此块的目标播放时间是 <code>12,500,000 µs</code>。Server 读取 960 帧/声道，把同一个时间戳分别附在 PCM 和 Opus 数据前。</li>
+          <li><strong>网络到达。</strong>A 可能在目标前 430 ms 收到，B 可能在目标前 360 ms 收到。到达时间不同不决定播放时间；二者解析同一个 <code>12,500,000</code>。</li>
+          <li><strong>解码与排队。</strong>A 直接 PCM decode，B Opus decode；各自调用 <code>ServerToLocalTime(12,500,000)</code> 得到本机时间域中的 <code>PlayAt</code>，放入 Scheduler 最小堆。</li>
+          <li><strong>启动缓冲。</strong>若 CLI 默认 <code>buffer-ms=150</code>，目标是至少 7 个 20 ms 块。达到门槛后 Scheduler 开始释放接近目标时刻的块。</li>
+          <li><strong>硬件播放。</strong>块进入各自的 Malgo ring；声卡 callback 每约 20 ms 取样。经过独立校准的 <code>static_delay_ms</code> 后，两台设备的声学输出应落在同一服务器时间轴附近。</li>
+          <li><strong>持续维持。</strong>每 10 秒再做一次 8 样本校时 burst。未来块的 server→local 映射随 offset/drift 估计更新；太晚超过 50 ms 的块直接丢弃。</li>
+        </ol>
+
+        <div class="svg-wrap">
+          <svg class="diagram" viewBox="0 0 1080 520" role="img" aria-labelledby="example-title example-desc">
+            <title id="example-title">两个客户端同步播放序列</title>
+            <desc id="example-desc">服务器向PCM客户端和Opus客户端发送相同播放时间戳的不同编码数据，客户端分别校时解码并在对应本地时刻播放。</desc>
+            <rect class="server" x="415" y="20" width="250" height="58" rx="12"/>
+            <text x="540" y="56" text-anchor="middle" font-size="17" font-weight="700">Server clock timeline</text>
+            <rect class="client" x="45" y="20" width="260" height="58" rx="12"/>
+            <text x="175" y="56" text-anchor="middle" font-size="17" font-weight="700">Client A · PCM</text>
+            <rect class="client" x="775" y="20" width="260" height="58" rx="12"/>
+            <text x="905" y="56" text-anchor="middle" font-size="17" font-weight="700">Client B · Opus</text>
+            <line x1="175" y1="95" x2="175" y2="485" stroke="var(--green)" stroke-width="3"/>
+            <line x1="540" y1="95" x2="540" y2="485" stroke="var(--blue)" stroke-width="3"/>
+            <line x1="905" y1="95" x2="905" y2="485" stroke="var(--green)" stroke-width="3"/>
+
+            <path class="arrow-green" d="M182 125 H533"/>
+            <text x="250" y="116" font-size="12">hello · PCM first</text>
+            <path class="arrow-green" d="M898 150 H547"/>
+            <text x="720" y="141" font-size="12">hello · Opus first</text>
+            <path class="arrow-blue" d="M533 185 H182"/>
+            <text x="255" y="176" font-size="12">stream/start PCM</text>
+            <path class="arrow-blue" d="M547 210 H898"/>
+            <text x="705" y="201" font-size="12">stream/start Opus</text>
+
+            <path class="arrow-purple dash" d="M182 248 H533"/>
+            <path class="arrow-purple dash" d="M533 270 H182"/>
+            <path class="arrow-purple dash" d="M898 248 H547"/>
+            <path class="arrow-purple dash" d="M547 270 H898"/>
+            <text x="540" y="238" text-anchor="middle" font-size="13" font-weight="700">8-sample clock sync burst</text>
+
+            <rect class="warn" x="415" y="303" width="250" height="68" rx="10"/>
+            <text x="540" y="331" text-anchor="middle" font-size="14" font-weight="700">serverNow = 12,000,000</text>
+            <text x="540" y="354" text-anchor="middle" font-size="13">playAt = 12,500,000 µs</text>
+            <path class="arrow-blue" d="M533 390 H182"/>
+            <text x="230" y="381" font-size="12">type 4 · ts · PCM</text>
+            <path class="arrow-blue" d="M547 414 H898"/>
+            <text x="712" y="405" font-size="12">type 4 · ts · Opus</text>
+
+            <circle cx="175" cy="464" r="12" fill="var(--green)"/>
+            <circle cx="905" cy="464" r="12" fill="var(--green)"/>
+            <line x1="187" y1="464" x2="893" y2="464" stroke="var(--purple)" stroke-width="3" stroke-dasharray="8 5"/>
+            <text x="540" y="455" text-anchor="middle" font-size="14" font-weight="700">same server timestamp → two local PlayAt values</text>
+            <text x="540" y="489" text-anchor="middle" class="muted" font-size="12">codec and packet arrival differ; intended acoustic time is shared</text>
+          </svg>
+        </div>
+      </section>
+
+      <section id="observations">
+        <h2>11. 实现观察：哪些已经成熟，哪些仍需验证</h2>
+
+        <p>下面不是说项目“不能用”，而是区分两件容易混淆的事：代码能处理微秒单位的时间戳，不代表喇叭真的能在微秒级同时振动。后者还受操作系统、软件缓冲、声卡和晶振影响。</p>
+
+        <h3>设计上做得好的部分</h3>
+        <ul>
+          <li>协议、Receiver、Player 三层边界清楚，便于替换 decoder 或输出。</li>
+          <li>Server 使用 per-client codec/encoder 和非阻塞发送队列，一个慢客户端不会阻塞所有客户端。</li>
+          <li>音频块固定 20 ms，并从单调时钟重新采样 timestamp，避免累积 tick 漂移。</li>
+          <li>四时间戳同步、最小 RTT 采样与二维 Kalman filter 的职责分离，测试也覆盖了漂移场景。</li>
+          <li>stream/start/clear/end 使格式切换、seek 和流结束成为显式状态机事件。</li>
+        </ul>
+
+        <h3>阅读代码后需要保留的工程警告</h3>
+        <div class="callout risk">
+          <span class="label">播放精度不能只看“微秒时间戳”。</span>当前 Scheduler 以 10 ms 轮询，并在目标时刻前后 50 ms 的窗口内把块送入软件 ring；真实出声还经过 80 ms ring、20 ms device period 和硬件延迟。协议时间戳是微秒级，但这份桌面 Player 实现的端到端声学精度需要实测，不能由时间戳分辨率直接推导。
+        </div>
+        <div class="callout risk">
+          <span class="label">客户端现在有第二条“声卡速度”闭环。</span><code>TimeFilter</code> 继续负责把 Server 时间换算成本地时间；<code>DriftController</code> 则观察声卡输出缓冲区，以 250 ms 为周期给出最多 ±500 ppm 的速度修正。默认的 <code>SincResampler</code> 用 128 个邻近采样、1024 个预计算小数相位和 Blackman-Harris 窗完成带限插值；没有音频背景时，可以把它理解成“不是粗暴丢掉一个点，而是参考前后约 2.7 ms 的波形，重新画出稍密或稍疏的一组点”。有限音轨结束时，协议读取器记录消息顺序，Scheduler 把结束标记排在最后一个已解码 PCM 块后，Player 再排空 sinc 保留的约 64 帧，因此尾音不会因为滤波器需要“看后面”而被截掉。
+        </div>
+        <div class="diagram" aria-label="客户端声卡时钟闭环">
+          <svg viewBox="0 0 980 250" role="img" aria-labelledby="asrc-title asrc-desc">
+            <title id="asrc-title">客户端自适应重采样闭环</title>
+            <desc id="asrc-desc">声卡缓冲深度进入 PI 控制器，产生 ppm 修正，多相 windowed-sinc 按修正速度生成 PCM，再送给声卡；声卡消费后形成反馈。</desc>
+            <defs>
+              <marker id="asrc-arrow" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto" markerUnits="strokeWidth"><path d="M0,0 L0,6 L9,3 z" fill="var(--blue)"/></marker>
+            </defs>
+            <rect class="node" x="30" y="58" width="180" height="72" rx="12"/><text x="120" y="86" text-anchor="middle" font-weight="700">输出缓冲深度</text><text x="120" y="111" text-anchor="middle" class="muted" font-size="13">目标约 40 ms</text>
+            <rect class="node" x="280" y="58" width="180" height="72" rx="12"/><text x="370" y="86" text-anchor="middle" font-weight="700">PI 控制器</text><text x="370" y="111" text-anchor="middle" class="muted" font-size="13">缓慢输出 ±ppm</text>
+            <rect class="node" x="530" y="42" width="210" height="104" rx="12"/><text x="635" y="74" text-anchor="middle" font-weight="700">多相 windowed-sinc</text><text x="635" y="99" text-anchor="middle" class="muted" font-size="13">选择相位表中的滤波系数</text><text x="635" y="122" text-anchor="middle" class="muted" font-size="13">生成稍多或稍少的 PCM</text>
+            <rect class="node" x="810" y="58" width="140" height="72" rx="12"/><text x="880" y="86" text-anchor="middle" font-weight="700">声卡 / DAC</text><text x="880" y="111" text-anchor="middle" class="muted" font-size="13">真实晶振速度</text>
+            <path d="M210 94 H280" fill="none" stroke="var(--blue)" stroke-width="3" marker-end="url(#asrc-arrow)"/><path d="M460 94 H530" fill="none" stroke="var(--blue)" stroke-width="3" marker-end="url(#asrc-arrow)"/><path d="M740 94 H810" fill="none" stroke="var(--blue)" stroke-width="3" marker-end="url(#asrc-arrow)"/>
+            <path d="M880 130 V205 H120 V134" fill="none" stroke="var(--purple)" stroke-width="3" stroke-dasharray="8 6" marker-end="url(#asrc-arrow)"/><text x="500" y="228" text-anchor="middle" class="muted" font-size="13">声卡消费速度改变缓冲深度，下一轮继续微调</text>
+          </svg>
+        </div>
+        <div class="callout warning">
+          <span class="label">高质量 ASRC 不是“零成本”。</span>默认 sinc 实现会保留约 64 帧的前视数据，并执行比线性插值更多的乘加。桌面和树莓派可优先使用它；CPU 或内存紧张的平台可以设置 <code>AudioClockResamplerLinear</code>，ESP32 产品则建议把同一接口换成 Q1.31 定点多相 FIR 或直接微调 I2S/APLL，但不要让两个速度控制器同时工作。
+        </div>
+        <div class="callout warning">
+          <span class="label">当前只有一个隐式 Group。</span><code>Group</code> 注释明确说明多 Group 是后续工作；不要把当前 API 外观理解成已经具备 Snapcast 那样完整的多 stream / 多 group 路由模型。
+        </div>
+        <div class="callout warning">
+          <span class="label">安全默认值偏开发环境。</span>Server 的 WebSocket upgrader 当前接受任意 Origin，并留有 production TODO。部署到非可信网络前应增加认证、加密、配对和 Origin/Host 限制。
+        </div>
+        <div class="callout warning">
+          <span class="label">Client 会发送的消息不一定都被这个 Server 处理。</span>Player 提供了 <code>stream/request-format</code> API，但 Server 当前的消息分派只处理校时、状态、告别和控制命令；格式切换请求会进入“未知消息”分支。做互操作或商业产品时，应按协议清单逐项做兼容测试。
+        </div>
+
+        <h3>建议的验证实验</h3>
+        <table>
+          <thead><tr><th>实验</th><th>测量</th><th>目的</th></tr></thead>
+          <tbody>
+            <tr><td>两台独立 USB DAC，持续 8 小时</td><td>左右声道脉冲的示波器时间差</td><td>验证硬件采样时钟漂移是否积累</td></tr>
+            <tr><td>Wi-Fi 注入 20–100 ms 抖动</td><td>Dropped、BufferDepth、声学断续</td><td>校准 buffer-ms 与 late-drop 阈值</td></tr>
+            <tr><td>PCM/FLAC/Opus 混合客户端</td><td>同一脉冲的跨 codec 偏差</td><td>验证 decoder/encoder 固定延迟</td></tr>
+            <tr><td>ESP32-S3 + I2S DAC</td><td>I2S DMA 深度、晶振 ppm、长期相位差</td><td>决定是否需要 ASRC 或样本微调闭环</td></tr>
+          </tbody>
+        </table>
+
+        <div class="source"><a href="../pkg/sendspin/scheduler.go">pkg/sendspin/scheduler.go:105–165</a> · <a href="../pkg/audio/output/malgo.go">pkg/audio/output/malgo.go:255–275, 351–410</a> · <a href="../pkg/audio/resample.go">pkg/audio/resample.go</a> · <a href="../pkg/sendspin/server.go">pkg/sendspin/server.go:114–119</a> · <a href="../pkg/sendspin/server_dispatch.go">pkg/sendspin/server_dispatch.go:17–37</a> · <a href="../pkg/protocol/client.go">pkg/protocol/client.go:615–627</a></div>
+      </section>
+
+      <section id="summary">
+        <h2>一页总结</h2>
+        <pre><code>Server:
+AudioSource.Read(20 ms PCM)
+  → one shared server timestamp = monotonicNow + 500 ms
+  → per-client codec negotiation / encode / buffer pacing
+  → [type=4][timestamp BE uint64][payload]
+
+Client:
+protocol.Client(WebSocket + channels)
+  → Receiver(clock sync + decode + schedule)
+  → Scheduler(server timestamp → local PlayAt)
+  → Player.consumeAudio
+  → Malgo ring buffer
+  → audio device callback
+
+Synchronization:
+8 × NTP-style four timestamps every 10 s
+  → choose minimum RTT sample
+  → 2D Kalman filter(offset + drift)
+  → convert every server timestamp into each client's local time
+
+Audio hardware clock:
+Malgo buffer depth every 250 ms
+  → bounded PI controller (±500 ppm)
+  → 128-tap / 1024-phase windowed-sinc ASRC
+  → keep DAC playback speed aligned for long-running streams</code></pre>
+        <p>读完后应能回答三个问题：Server 如何为不同客户端发送同一时间轴上的不同 codec？Client 如何把 server monotonic timestamp 换算成本地时间？协议级校时与声卡级长期漂移补偿为什么是两个不同问题？</p>
+      </section>
+    </main>
+  </div>
+
+  <footer>基于 sendspin-go commit c61a40513249，并补充 code/adaptive-audio-clock 分支实现的源码阅读记录。代码继续演进时，应重新核对协议版本、调度窗口与时钟同步实现。</footer>
+</div>
+</body>
+</html>
