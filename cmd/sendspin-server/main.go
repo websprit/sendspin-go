@@ -25,6 +25,8 @@ var (
 	noMDNS          = flag.Bool("no-mdns", false, "Disable mDNS advertisement")
 	noTUI           = flag.Bool("no-tui", false, "Disable TUI, use streaming logs instead")
 	audioFile       = flag.String("audio", "", "Audio source to stream (MP3, FLAC, HTTP URL, HLS). Default: test tone")
+	testSampleRate  = flag.Int("test-sample-rate", sendspin.DefaultSampleRate, "Built-in test tone sample rate")
+	testChannels    = flag.Int("test-channels", sendspin.DefaultChannels, "Built-in test tone channels")
 	discoverClients = flag.Bool("discover-clients", false, "Enable server-initiated discovery: browse _sendspin._tcp and dial out to clients")
 	daemon          = flag.Bool("daemon", false, "Daemon mode: log to stdout only (journalctl-friendly), no TUI, no log file")
 	configPath      = flag.String("config", "", "Path to server.yaml config file. Default search: $SENDSPIN_SERVER_CONFIG, ~/.config/sendspin/server.yaml, /etc/sendspin/server.yaml.")
@@ -88,7 +90,7 @@ func main() {
 
 	var source sendspin.AudioSource
 	if *audioFile == "" {
-		source = sendspin.NewTestTone(sendspin.DefaultSampleRate, sendspin.DefaultChannels)
+		source = sendspin.NewTestTone(*testSampleRate, *testChannels)
 	} else {
 		internalSource, err := server.NewAudioSource(*audioFile)
 		if err != nil {
@@ -107,7 +109,7 @@ func main() {
 		SourceSpec:      sendspin.SourceSpec{URI: *audioFile},
 		SourceFactory: func(_ context.Context, spec sendspin.SourceSpec) (sendspin.AudioSource, error) {
 			if spec.URI == "" {
-				return sendspin.NewTestTone(sendspin.DefaultSampleRate, sendspin.DefaultChannels), nil
+				return sendspin.NewTestTone(*testSampleRate, *testChannels), nil
 			}
 			return server.NewAudioSource(spec.URI)
 		},
