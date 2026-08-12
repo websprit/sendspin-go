@@ -18,16 +18,26 @@ type runtimeTestSource struct {
 	closed   bool
 	rate     int
 	channels int
+	maxRead  int
+	zeroRead bool
 }
 
 func (s *runtimeTestSource) Read(samples []int32) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.reads++
-	for i := range samples {
+	if s.zeroRead {
+		s.zeroRead = false
+		return 0, nil
+	}
+	limit := len(samples)
+	if s.maxRead > 0 && limit > s.maxRead {
+		limit = s.maxRead
+	}
+	for i := range samples[:limit] {
 		samples[i] = s.value
 	}
-	return len(samples), nil
+	return limit, nil
 }
 
 func (s *runtimeTestSource) SampleRate() int { return s.rate }
@@ -123,5 +133,66 @@ func TestGroupRuntimeDoesNotStreamUnnegotiatedClient(t *testing.T) {
 	runtime.streamAt(0, false)
 	if len(client.sendChan) != 0 {
 		t.Fatal("runtime streamed before the new group negotiated a codec")
+	}
+}
+
+func TestGroupRuntimeStreamsShort44100HzStereoReadsToTwoOpusClients(t *testing.T) {
+	source := &runtimeTestSource{value: 0x10200, rate: 44100, channels: 2, maxRead: 1152}
+	runtime := newGroupRuntime("mp3-group", "MP3 group", SourceSpec{URI: "song.mp3"}, source, func() int64 { return 10 })
+	defer runtime.Close()
+
+	clients := []*ServerClient{newRuntimeTestClient("atom-voice-a"), newRuntimeTestClient("atom-voice-b")}
+	for _, client := range clients {
+		client.capabilities.SupportedFormats = []protocol.AudioFormat{{
+			Codec: "opus", SampleRate: 48000, BitDepth: 16, Channels: 2,
+		}}
+		transitionClientGroup(client, runtime.group.ID(), false)
+		runtime.group.addClient(client)
+		waitForRuntimeCodec(t, client)
+	}
+
+	runtime.streamAt(123456, false)
+
+	for _, client := range clients {
+		select {
+		case raw := <-client.sendChan:
+			chunk, ok := raw.([]byte)
+			if !ok {
+				t.Fatalf("client %s received %T, want binary Opus chunk", client.ID(), raw)
+			}
+			if len(chunk) <= protocol.BinaryMessageHeaderSize {
+				t.Fatalf("client %s Opus chunk length = %d, want payload", client.ID(), len(chunk))
+			}
+		case <-time.After(100 * time.Millisecond):
+			t.Fatalf("44.1kHz stereo source produced no Opus audio chunk for %s", client.ID())
+		}
+	}
+	if source.reads < 2 {
+		t.Fatalf("source reads = %d, want short reads to be accumulated", source.reads)
+	}
+}
+
+func TestGroupRuntimeRetriesOneZeroLengthRead(t *testing.T) {
+	source := &runtimeTestSource{value: 0x10200, rate: 48000, channels: 2, zeroRead: true}
+	runtime := newGroupRuntime("looping-file", "Looping file", SourceSpec{URI: "song.mp3"}, source, func() int64 { return 10 })
+	defer runtime.Close()
+
+	client := newRuntimeTestClient("atom-voice")
+	transitionClientGroup(client, runtime.group.ID(), false)
+	runtime.group.addClient(client)
+	waitForRuntimeCodec(t, client)
+
+	runtime.streamAt(123456, false)
+
+	select {
+	case raw := <-client.sendChan:
+		if _, ok := raw.([]byte); !ok {
+			t.Fatalf("client received %T, want binary chunk", raw)
+		}
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("one zero-length source read dropped the audio chunk")
+	}
+	if source.reads != 2 {
+		t.Fatalf("source reads = %d, want one immediate retry", source.reads)
 	}
 }

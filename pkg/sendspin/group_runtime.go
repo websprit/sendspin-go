@@ -3,6 +3,7 @@
 package sendspin
 
 import (
+	"io"
 	"log"
 	"sync"
 
@@ -57,7 +58,35 @@ func (r *groupRuntime) streamAt(currentTime int64, debug bool) {
 	chunkSamples := (r.source.SampleRate() * ChunkDurationMs) / 1000
 	totalSamples := chunkSamples * r.source.Channels()
 	samples := make([]int32, totalSamples)
-	n, err := r.source.Read(samples)
+	n := 0
+	var err error
+	for n < len(samples) {
+		var read int
+		read, err = r.source.Read(samples[n:])
+		if read < 0 || read > len(samples)-n {
+			err = io.ErrUnexpectedEOF
+			break
+		}
+		n += read
+		if err != nil {
+			break
+		}
+		if read == 0 {
+			read, err = r.source.Read(samples[n:])
+			if read < 0 || read > len(samples)-n {
+				err = io.ErrUnexpectedEOF
+				break
+			}
+			n += read
+			if err != nil {
+				break
+			}
+			if read == 0 {
+				err = io.ErrNoProgress
+				break
+			}
+		}
+	}
 	if err != nil {
 		r.readErrors++
 		if r.readErrors <= 3 || r.readErrors%50 == 0 {

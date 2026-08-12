@@ -39,7 +39,7 @@ func (r *Resampler) Resample(input []int32, output []int32) int {
 		inputPos := r.position
 		inputIdx := int(inputPos)
 
-		if inputIdx >= inputFrames-1 {
+		if inputIdx >= inputFrames {
 			break
 		}
 
@@ -47,7 +47,10 @@ func (r *Resampler) Resample(input []int32, output []int32) int {
 
 		for ch := 0; ch < r.channels; ch++ {
 			sample1 := input[inputIdx*r.channels+ch]
-			sample2 := input[(inputIdx+1)*r.channels+ch]
+			sample2 := sample1
+			if inputIdx+1 < inputFrames {
+				sample2 = input[(inputIdx+1)*r.channels+ch]
+			}
 
 			interpolated := float64(sample1)*(1.0-frac) + float64(sample2)*frac
 			output[outIdx*r.channels+ch] = int32(interpolated)
