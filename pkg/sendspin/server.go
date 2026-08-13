@@ -170,7 +170,7 @@ func NewServer(config ServerConfig) (*Server, error) {
 				return nil, fmt.Errorf("restore group %q source: %w", id, err)
 			}
 		}
-		runtime := newGroupRuntime(id, groupSpec.Name, groupSpec.Source, source, s.getClockMicros)
+		runtime := newGroupRuntime(id, groupSpec.Name, groupSpec.Source, source, s.getClockMicros, s.controllerConfig(id, groupSpec.Playlist))
 		runtime.group.SetPlaybackState(groupSpec.PlaybackState)
 		s.runtimes[id] = runtime
 	}
@@ -555,6 +555,32 @@ func (s *Server) runtimeForClient(c *ServerClient) *groupRuntime {
 	s.runtimesMu.RLock()
 	defer s.runtimesMu.RUnlock()
 	return s.runtimes[groupID]
+}
+
+func (s *Server) controllerConfig(groupID string, playlist *PlaylistSpec) *ControllerConfig {
+	commands := []string{"play", "pause", "stop"}
+	repeat := "off"
+	shuffle := false
+	if playlist != nil {
+		commands = append(commands, "next", "previous", "repeat_off", "repeat_one", "repeat_all", "shuffle", "unshuffle")
+		repeat = playlist.Repeat
+		shuffle = playlist.Shuffle
+	}
+	return &ControllerConfig{
+		SupportedCommands: commands,
+		Repeat:            repeat,
+		Shuffle:           shuffle,
+		ClockMicros:       s.getClockMicros,
+		OnCommand: func(_ *ServerClient, command string) {
+			if _, err := s.multiroom.Apply(context.Background(), MultiroomCommand{
+				Type:    MultiroomCommandControlPlayback,
+				GroupID: groupID,
+				Control: PlaybackControl(command),
+			}); err != nil {
+				log.Printf("Group %s playback command %q failed: %v", groupID, command, err)
+			}
+		},
+	}
 }
 
 // activateRoles filters a client's advertised role list down to the roles

@@ -71,6 +71,28 @@ func TestControlAPI_SnapshotAndGroupLifecycle(t *testing.T) {
 	}
 }
 
+func TestControlAPI_PlaylistTransportControls(t *testing.T) {
+	handler := newControlAPITestHandler(t, "")
+	createBody := `{"id":"kitchen","playlist":{"tracks":[{"uri":"one.mp3"},{"uri":"two.mp3"}],"current_index":0,"repeat":"all"}}`
+	resp := controlAPIRequest(t, handler, http.MethodPost, "/api/v1/groups", createBody, nil)
+	if resp.Code != http.StatusCreated {
+		t.Fatalf("create status = %d, body %s", resp.Code, resp.Body.String())
+	}
+
+	resp = controlAPIRequest(t, handler, http.MethodPost, "/api/v1/groups/kitchen/control", `{"command":"next"}`, map[string]string{"If-Match": `"1"`})
+	if resp.Code != http.StatusOK {
+		t.Fatalf("next status = %d, body %s", resp.Code, resp.Body.String())
+	}
+	var result MultiroomResult
+	if err := json.Unmarshal(resp.Body.Bytes(), &result); err != nil {
+		t.Fatalf("decode next result: %v", err)
+	}
+	group := result.Snapshot.Groups["kitchen"]
+	if group.Source.URI != "two.mp3" || group.Playlist == nil || group.Playlist.CurrentIndex != 1 {
+		t.Fatalf("next group = %+v", group)
+	}
+}
+
 func TestControlAPI_TopologyConflictAndIdempotencyHeaders(t *testing.T) {
 	handler := newControlAPITestHandler(t, "")
 

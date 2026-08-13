@@ -14,15 +14,16 @@ import (
 type groupRuntime struct {
 	mu sync.Mutex
 
-	name       string
-	sourceSpec SourceSpec
-	source     AudioSource
-	group      *Group
-	readErrors int
-	closed     bool
+	name        string
+	sourceSpec  SourceSpec
+	source      AudioSource
+	group       *Group
+	readErrors  int
+	eofReported bool
+	closed      bool
 }
 
-func newGroupRuntime(id, name string, sourceSpec SourceSpec, source AudioSource, clockMicros func() int64) *groupRuntime {
+func newGroupRuntime(id, name string, sourceSpec SourceSpec, source AudioSource, clockMicros func() int64, controllerConfig *ControllerConfig) *groupRuntime {
 	r := &groupRuntime{
 		name:       name,
 		sourceSpec: sourceSpec,
@@ -44,14 +45,17 @@ func newGroupRuntime(id, name string, sourceSpec SourceSpec, source AudioSource,
 			return encode.NewFLACEncoder(sampleRate, channels, bitDepth, blockSize)
 		},
 	}))
+	if controllerConfig != nil {
+		r.group.RegisterRole(NewControllerRole(*controllerConfig))
+	}
 	return r
 }
 
-func (r *groupRuntime) streamAt(currentTime int64, debug bool) {
+func (r *groupRuntime) streamAt(currentTime int64, debug bool) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed || r.group.PlaybackState() != "playing" {
-		return
+		return false
 	}
 
 	playbackTime := currentTime + BufferAheadMs*1000
@@ -88,6 +92,13 @@ func (r *groupRuntime) streamAt(currentTime int64, debug bool) {
 		}
 	}
 	if err != nil {
+		if err == io.EOF && r.sourceSpec.SinglePass {
+			if r.eofReported {
+				return false
+			}
+			r.eofReported = true
+			return true
+		}
 		r.readErrors++
 		if r.readErrors <= 3 || r.readErrors%50 == 0 {
 			log.Printf("Group %s audio source read failed (%d consecutive): %v", r.group.ID(), r.readErrors, err)
@@ -95,13 +106,14 @@ func (r *groupRuntime) streamAt(currentTime int64, debug bool) {
 		if r.readErrors == 50 {
 			r.notifyStreamEnd()
 		}
-		return
+		return false
 	}
 	r.readErrors = 0
 
 	for _, c := range r.group.Clients() {
 		r.sendSamples(c, currentTime, playbackTime, samples[:n], debug)
 	}
+	return false
 }
 
 func (r *groupRuntime) sendSamples(c *ServerClient, currentTime, playbackTime int64, samples []int32, debug bool) {

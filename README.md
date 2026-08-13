@@ -283,6 +283,28 @@ curl -X PUT http://SERVER:8927/api/v1/topology \
   -d '{"topology":{"kitchen":["speaker-a","speaker-b"]}}'
 ```
 
+Each group can instead own an ordered playlist. Local MP3 and FLAC tracks are
+opened in single-pass mode, so EOF advances the whole synchronized group. The
+legacy `source` form remains supported and continues looping one file.
+
+```bash
+curl -X POST http://SERVER:8927/api/v1/groups \
+  -H 'Authorization: Bearer YOUR_TOKEN' \
+  -H 'Content-Type: application/json' \
+  -d '{"id":"whole-home","name":"Whole Home","playlist":{"tracks":[{"uri":"/music/one.mp3"},{"uri":"/music/two.flac"}],"current_index":0,"repeat":"all"}}'
+
+curl -X POST http://SERVER:8927/api/v1/groups/whole-home/control \
+  -H 'Authorization: Bearer YOUR_TOKEN' \
+  -H 'Content-Type: application/json' \
+  -d '{"command":"next"}'
+```
+
+Playback commands are `play`, `pause`, `stop`, `next`, `previous`,
+`repeat_off`, `repeat_one`, `repeat_all`, `shuffle`, and `unshuffle`. Playlist
+state (`tracks`, `current_index`, `repeat`, and `shuffle`) appears in snapshots
+and is stored by `--multiroom-state`. Sendspin controller-role clients can send
+the same commands through `client/command`.
+
 Use `ws://SERVER:8927/api/v1/events?after_revision=N` for replayable updates.
 See [the implementation plan](docs/multiroom-control-plan.md) for the state,
 atomicity, and reconnect contracts.
@@ -650,7 +672,7 @@ Found a bug or have a feature request? Please check existing issues or create a 
 
 - [ ] Album artwork end-to-end (downloader exists; not fully wired to TUI surfaces)
 - [ ] Player groups and zones
-- [ ] Playlist/queue management
+- [x] Per-group playlist/queue management
 - [ ] Cross-fade between tracks
 
 **Developer experience:**
@@ -671,7 +693,7 @@ Found a bug or have a feature request? Please check existing issues or create a 
 
 **Planned**
 
-- **v2.0.0 (Advanced Multi-Room)** — player groups and zones, synchronized playback controls, playlist management
+- **v2.0.0 (Advanced Multi-Room)** — player groups and zones plus expanded playback-control surfaces
 
 ## Protocol
 

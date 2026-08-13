@@ -4,6 +4,7 @@ package sendspin
 
 import (
 	"encoding/binary"
+	"io"
 	"sync"
 	"testing"
 	"time"
@@ -20,12 +21,16 @@ type runtimeTestSource struct {
 	channels int
 	maxRead  int
 	zeroRead bool
+	err      error
 }
 
 func (s *runtimeTestSource) Read(samples []int32) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.reads++
+	if s.err != nil {
+		return 0, s.err
+	}
 	if s.zeroRead {
 		s.zeroRead = false
 		return 0, nil
@@ -38,6 +43,19 @@ func (s *runtimeTestSource) Read(samples []int32) (int, error) {
 		samples[i] = s.value
 	}
 	return limit, nil
+}
+
+func TestGroupRuntimeReportsPlaylistTrackEOFImmediately(t *testing.T) {
+	source := &runtimeTestSource{rate: 48000, channels: 2, err: io.EOF}
+	runtime := newGroupRuntime("playlist", "Playlist", SourceSpec{URI: "one.mp3", SinglePass: true}, source, func() int64 { return 0 }, nil)
+	defer runtime.Close()
+
+	if ended := runtime.streamAt(0, false); !ended {
+		t.Fatal("single-pass EOF was not reported to playlist coordinator")
+	}
+	if source.reads != 1 {
+		t.Fatalf("source reads = %d, want one EOF read", source.reads)
+	}
 }
 
 func (s *runtimeTestSource) SampleRate() int { return s.rate }
@@ -81,7 +99,7 @@ func waitForRuntimeCodec(t *testing.T, c *ServerClient) {
 
 func TestGroupRuntimeFansOneReadToMembersWithSameTimestamp(t *testing.T) {
 	source := &runtimeTestSource{value: 0x10200, rate: 48000, channels: 2}
-	runtime := newGroupRuntime("living-room", "Living room", SourceSpec{URI: "tone:a"}, source, func() int64 { return 10 })
+	runtime := newGroupRuntime("living-room", "Living room", SourceSpec{URI: "tone:a"}, source, func() int64 { return 10 }, nil)
 	defer runtime.Close()
 
 	a := newRuntimeTestClient("speaker-a")
@@ -122,7 +140,7 @@ func TestGroupRuntimeFansOneReadToMembersWithSameTimestamp(t *testing.T) {
 
 func TestGroupRuntimeDoesNotStreamUnnegotiatedClient(t *testing.T) {
 	source := &runtimeTestSource{value: 1, rate: 48000, channels: 2}
-	runtime := newGroupRuntime("kitchen", "Kitchen", SourceSpec{}, source, func() int64 { return 0 })
+	runtime := newGroupRuntime("kitchen", "Kitchen", SourceSpec{}, source, func() int64 { return 0 }, nil)
 	defer runtime.Close()
 
 	client := newRuntimeTestClient("moving-speaker")
@@ -138,7 +156,7 @@ func TestGroupRuntimeDoesNotStreamUnnegotiatedClient(t *testing.T) {
 
 func TestGroupRuntimeStreamsShort44100HzStereoReadsToTwoOpusClients(t *testing.T) {
 	source := &runtimeTestSource{value: 0x10200, rate: 44100, channels: 2, maxRead: 1152}
-	runtime := newGroupRuntime("mp3-group", "MP3 group", SourceSpec{URI: "song.mp3"}, source, func() int64 { return 10 })
+	runtime := newGroupRuntime("mp3-group", "MP3 group", SourceSpec{URI: "song.mp3"}, source, func() int64 { return 10 }, nil)
 	defer runtime.Close()
 
 	clients := []*ServerClient{newRuntimeTestClient("atom-voice-a"), newRuntimeTestClient("atom-voice-b")}
@@ -174,7 +192,7 @@ func TestGroupRuntimeStreamsShort44100HzStereoReadsToTwoOpusClients(t *testing.T
 
 func TestGroupRuntimeRetriesOneZeroLengthRead(t *testing.T) {
 	source := &runtimeTestSource{value: 0x10200, rate: 48000, channels: 2, zeroRead: true}
-	runtime := newGroupRuntime("looping-file", "Looping file", SourceSpec{URI: "song.mp3"}, source, func() int64 { return 10 })
+	runtime := newGroupRuntime("looping-file", "Looping file", SourceSpec{URI: "song.mp3"}, source, func() int64 { return 10 }, nil)
 	defer runtime.Close()
 
 	client := newRuntimeTestClient("atom-voice")

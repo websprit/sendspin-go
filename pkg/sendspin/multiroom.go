@@ -4,12 +4,15 @@ package sendspin
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"reflect"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 var (
@@ -27,6 +30,7 @@ const (
 	MultiroomCommandDeleteGroup     MultiroomCommandType = "group.delete"
 	MultiroomCommandReplaceMembers  MultiroomCommandType = "members.replace"
 	MultiroomCommandReplaceTopology MultiroomCommandType = "topology.replace"
+	MultiroomCommandControlPlayback MultiroomCommandType = "playback.control"
 )
 
 type MultiroomEventType string
@@ -52,16 +56,43 @@ type MultiroomConfig struct {
 }
 
 type SourceSpec struct {
-	Kind string `json:"kind,omitempty"`
-	URI  string `json:"uri,omitempty"`
+	Kind       string `json:"kind,omitempty"`
+	URI        string `json:"uri,omitempty"`
+	SinglePass bool   `json:"-"`
 }
 
+type PlaylistSpec struct {
+	Tracks       []SourceSpec `json:"tracks"`
+	CurrentIndex int          `json:"current_index"`
+	Repeat       string       `json:"repeat,omitempty"`
+	Shuffle      bool         `json:"shuffle,omitempty"`
+	ShuffleOrder []int        `json:"shuffle_order,omitempty"`
+	ShufflePos   int          `json:"shuffle_position,omitempty"`
+}
+
+type PlaybackControl string
+
+const (
+	PlaybackControlPlay       PlaybackControl = "play"
+	PlaybackControlPause      PlaybackControl = "pause"
+	PlaybackControlStop       PlaybackControl = "stop"
+	PlaybackControlNext       PlaybackControl = "next"
+	PlaybackControlPrevious   PlaybackControl = "previous"
+	PlaybackControlTrackEnded PlaybackControl = "track_ended"
+	PlaybackControlRepeatOff  PlaybackControl = "repeat_off"
+	PlaybackControlRepeatOne  PlaybackControl = "repeat_one"
+	PlaybackControlRepeatAll  PlaybackControl = "repeat_all"
+	PlaybackControlShuffle    PlaybackControl = "shuffle"
+	PlaybackControlUnshuffle  PlaybackControl = "unshuffle"
+)
+
 type MultiroomGroupSpec struct {
-	ID            string     `json:"id,omitempty"`
-	Name          string     `json:"name,omitempty"`
-	Source        SourceSpec `json:"source,omitempty"`
-	PlaybackState string     `json:"playback_state,omitempty"`
-	Members       []string   `json:"members,omitempty"`
+	ID            string        `json:"id,omitempty"`
+	Name          string        `json:"name,omitempty"`
+	Source        SourceSpec    `json:"source,omitempty"`
+	Playlist      *PlaylistSpec `json:"playlist,omitempty"`
+	PlaybackState string        `json:"playback_state,omitempty"`
+	Members       []string      `json:"members,omitempty"`
 }
 
 type MultiroomSpeakerSnapshot struct {
@@ -76,11 +107,12 @@ type MultiroomSpeakerSnapshot struct {
 }
 
 type MultiroomGroupSnapshot struct {
-	ID            string     `json:"id"`
-	Name          string     `json:"name"`
-	Source        SourceSpec `json:"source,omitempty"`
-	PlaybackState string     `json:"playback_state"`
-	Members       []string   `json:"members"`
+	ID            string        `json:"id"`
+	Name          string        `json:"name"`
+	Source        SourceSpec    `json:"source,omitempty"`
+	Playlist      *PlaylistSpec `json:"playlist,omitempty"`
+	PlaybackState string        `json:"playback_state"`
+	Members       []string      `json:"members"`
 }
 
 type MultiroomSnapshot struct {
@@ -98,6 +130,7 @@ type MultiroomCommand struct {
 	Group            MultiroomGroupSpec   `json:"group,omitempty"`
 	Members          []string             `json:"members,omitempty"`
 	Topology         map[string][]string  `json:"topology,omitempty"`
+	Control          PlaybackControl      `json:"control,omitempty"`
 }
 
 type MultiroomResult struct {
@@ -136,6 +169,7 @@ type multiroomGroupState struct {
 	ID            string
 	Name          string
 	Source        SourceSpec
+	Playlist      *PlaylistSpec
 	PlaybackState string
 	Members       map[string]struct{}
 }
@@ -300,7 +334,8 @@ func (c *multiroomCoordinator) applyLocked(cmd MultiroomCommand) (MultiroomEvent
 		c.groups[id] = multiroomGroupState{
 			ID:            id,
 			Name:          name,
-			Source:        cmd.Group.Source,
+			Source:        effectiveSource(cmd.Group.Source, cmd.Group.Playlist),
+			Playlist:      clonePlaylist(cmd.Group.Playlist),
 			PlaybackState: playback,
 			Members:       make(map[string]struct{}),
 		}
@@ -320,9 +355,26 @@ func (c *multiroomCoordinator) applyLocked(cmd MultiroomCommand) (MultiroomEvent
 		}
 		if cmd.Group.Source.Kind != "" || cmd.Group.Source.URI != "" {
 			group.Source = cmd.Group.Source
+			group.Playlist = nil
+		}
+		if cmd.Group.Playlist != nil {
+			group.Playlist = clonePlaylist(cmd.Group.Playlist)
+			group.Source = effectiveSource(SourceSpec{}, group.Playlist)
 		}
 		if playback := strings.TrimSpace(cmd.Group.PlaybackState); playback != "" {
 			group.PlaybackState = playback
+		}
+		c.groups[id] = group
+		return MultiroomEventGroupUpdated, id, nil
+
+	case MultiroomCommandControlPlayback:
+		id := strings.TrimSpace(cmd.GroupID)
+		group, ok := c.groups[id]
+		if !ok {
+			return "", "", fmt.Errorf("%w: group %q", ErrMultiroomNotFound, id)
+		}
+		if err := applyPlaybackControl(&group, cmd.Control); err != nil {
+			return "", "", err
 		}
 		c.groups[id] = group
 		return MultiroomEventGroupUpdated, id, nil
@@ -446,6 +498,7 @@ func (c *multiroomCoordinator) snapshotLocked() MultiroomSnapshot {
 			ID:            group.ID,
 			Name:          group.Name,
 			Source:        group.Source,
+			Playlist:      clonePlaylist(group.Playlist),
 			PlaybackState: group.PlaybackState,
 			Members:       sortedSet(group.Members),
 		}
@@ -518,7 +571,10 @@ func (c *multiroomCoordinator) restoreSnapshot(snapshot MultiroomSnapshot) error
 		if playback == "" {
 			playback = "playing"
 		}
-		groups[id] = multiroomGroupState{ID: id, Name: group.Name, Source: group.Source, PlaybackState: playback, Members: members}
+		if err := validateGroupPatch(MultiroomGroupSpec{Source: group.Source, Playlist: group.Playlist, PlaybackState: playback}); err != nil {
+			return err
+		}
+		groups[id] = multiroomGroupState{ID: id, Name: group.Name, Source: effectiveSource(group.Source, group.Playlist), Playlist: clonePlaylist(group.Playlist), PlaybackState: playback, Members: members}
 	}
 	speakers := make(map[string]MultiroomSpeakerSnapshot, len(snapshot.Speakers))
 	for id, speaker := range snapshot.Speakers {
@@ -592,12 +648,193 @@ func validateGroupPatch(group MultiroomGroupSpec) error {
 	if len(group.Source.Kind) > 64 || len(group.Source.URI) > 8192 {
 		return fmt.Errorf("%w: source description is too long", ErrMultiroomInvalidCommand)
 	}
+	if group.Playlist != nil {
+		if len(group.Playlist.Tracks) == 0 {
+			return fmt.Errorf("%w: playlist must contain at least one track", ErrMultiroomInvalidCommand)
+		}
+		if len(group.Playlist.Tracks) > 10000 {
+			return fmt.Errorf("%w: playlist contains too many tracks", ErrMultiroomInvalidCommand)
+		}
+		if group.Playlist.CurrentIndex < 0 || group.Playlist.CurrentIndex >= len(group.Playlist.Tracks) {
+			return fmt.Errorf("%w: playlist current_index %d is out of range", ErrMultiroomInvalidCommand, group.Playlist.CurrentIndex)
+		}
+		if group.Playlist.Repeat != "" && group.Playlist.Repeat != "off" && group.Playlist.Repeat != "one" && group.Playlist.Repeat != "all" {
+			return fmt.Errorf("%w: unsupported repeat mode %q", ErrMultiroomInvalidCommand, group.Playlist.Repeat)
+		}
+		if err := validateShuffleState(group.Playlist); err != nil {
+			return err
+		}
+		for _, track := range group.Playlist.Tracks {
+			if strings.TrimSpace(track.URI) == "" {
+				return fmt.Errorf("%w: playlist track uri is required", ErrMultiroomInvalidCommand)
+			}
+			if len(track.Kind) > 64 || len(track.URI) > 8192 {
+				return fmt.Errorf("%w: playlist track description is too long", ErrMultiroomInvalidCommand)
+			}
+		}
+	}
 	switch group.PlaybackState {
 	case "", "playing", "paused", "stopped":
 		return nil
 	default:
 		return fmt.Errorf("%w: unsupported playback state %q", ErrMultiroomInvalidCommand, group.PlaybackState)
 	}
+}
+
+func effectiveSource(source SourceSpec, playlist *PlaylistSpec) SourceSpec {
+	if playlist == nil || len(playlist.Tracks) == 0 || playlist.CurrentIndex < 0 || playlist.CurrentIndex >= len(playlist.Tracks) {
+		return source
+	}
+	track := playlist.Tracks[playlist.CurrentIndex]
+	track.SinglePass = true
+	return track
+}
+
+func clonePlaylist(playlist *PlaylistSpec) *PlaylistSpec {
+	if playlist == nil {
+		return nil
+	}
+	copy := *playlist
+	copy.Tracks = append([]SourceSpec(nil), playlist.Tracks...)
+	copy.ShuffleOrder = append([]int(nil), playlist.ShuffleOrder...)
+	if copy.Repeat == "" {
+		copy.Repeat = "off"
+	}
+	return &copy
+}
+
+func applyPlaybackControl(group *multiroomGroupState, control PlaybackControl) error {
+	switch control {
+	case PlaybackControlPlay:
+		group.PlaybackState = "playing"
+		return nil
+	case PlaybackControlPause:
+		group.PlaybackState = "paused"
+		return nil
+	case PlaybackControlStop:
+		group.PlaybackState = "stopped"
+		return nil
+	}
+	if group.Playlist == nil || len(group.Playlist.Tracks) == 0 {
+		return fmt.Errorf("%w: group has no playlist", ErrMultiroomInvalidCommand)
+	}
+	playlist := clonePlaylist(group.Playlist)
+	switch control {
+	case PlaybackControlNext:
+		playlist.CurrentIndex = nextPlaylistIndex(playlist)
+		group.PlaybackState = "playing"
+	case PlaybackControlPrevious:
+		playlist.CurrentIndex = previousPlaylistIndex(playlist)
+		group.PlaybackState = "playing"
+	case PlaybackControlTrackEnded:
+		switch playlist.Repeat {
+		case "one":
+			// Reopen the same source from the beginning.
+		case "all":
+			playlist.CurrentIndex = nextPlaylistIndex(playlist)
+		default:
+			if playlistFinished(playlist) {
+				group.PlaybackState = "stopped"
+			} else {
+				playlist.CurrentIndex = nextPlaylistIndex(playlist)
+			}
+		}
+	case PlaybackControlRepeatOff:
+		playlist.Repeat = "off"
+	case PlaybackControlRepeatOne:
+		playlist.Repeat = "one"
+	case PlaybackControlRepeatAll:
+		playlist.Repeat = "all"
+	case PlaybackControlShuffle:
+		playlist.Shuffle = true
+		initializeShuffleOrder(playlist)
+	case PlaybackControlUnshuffle:
+		playlist.Shuffle = false
+		playlist.ShuffleOrder = nil
+		playlist.ShufflePos = 0
+	default:
+		return fmt.Errorf("%w: unsupported playback control %q", ErrMultiroomInvalidCommand, control)
+	}
+	group.Playlist = playlist
+	group.Source = effectiveSource(group.Source, playlist)
+	return nil
+}
+
+func playlistFinished(playlist *PlaylistSpec) bool {
+	if playlist.Shuffle && len(playlist.ShuffleOrder) > 0 {
+		return playlist.ShufflePos == len(playlist.ShuffleOrder)-1
+	}
+	return playlist.CurrentIndex == len(playlist.Tracks)-1
+}
+
+func nextPlaylistIndex(playlist *PlaylistSpec) int {
+	if playlist.Shuffle && len(playlist.Tracks) > 1 {
+		ensureShuffleOrder(playlist)
+		playlist.ShufflePos = (playlist.ShufflePos + 1) % len(playlist.ShuffleOrder)
+		return playlist.ShuffleOrder[playlist.ShufflePos]
+	}
+	return (playlist.CurrentIndex + 1) % len(playlist.Tracks)
+}
+
+func previousPlaylistIndex(playlist *PlaylistSpec) int {
+	if playlist.Shuffle && len(playlist.Tracks) > 1 {
+		ensureShuffleOrder(playlist)
+		playlist.ShufflePos = (playlist.ShufflePos - 1 + len(playlist.ShuffleOrder)) % len(playlist.ShuffleOrder)
+		return playlist.ShuffleOrder[playlist.ShufflePos]
+	}
+	return (playlist.CurrentIndex - 1 + len(playlist.Tracks)) % len(playlist.Tracks)
+}
+
+func ensureShuffleOrder(playlist *PlaylistSpec) {
+	if validateShuffleState(playlist) != nil || len(playlist.ShuffleOrder) == 0 {
+		initializeShuffleOrder(playlist)
+	}
+}
+
+func initializeShuffleOrder(playlist *PlaylistSpec) {
+	playlist.ShuffleOrder = make([]int, len(playlist.Tracks))
+	for i := range playlist.ShuffleOrder {
+		playlist.ShuffleOrder[i] = i
+	}
+	for i := len(playlist.ShuffleOrder) - 1; i > 0; i-- {
+		j := secureRandomIndex(i + 1)
+		playlist.ShuffleOrder[i], playlist.ShuffleOrder[j] = playlist.ShuffleOrder[j], playlist.ShuffleOrder[i]
+	}
+	for pos, index := range playlist.ShuffleOrder {
+		if index == playlist.CurrentIndex {
+			playlist.ShuffleOrder[0], playlist.ShuffleOrder[pos] = playlist.ShuffleOrder[pos], playlist.ShuffleOrder[0]
+			break
+		}
+	}
+	playlist.ShufflePos = 0
+}
+
+func secureRandomIndex(limit int) int {
+	var bytes [8]byte
+	if _, err := rand.Read(bytes[:]); err != nil {
+		return int(time.Now().UnixNano() % int64(limit))
+	}
+	return int(binary.LittleEndian.Uint64(bytes[:]) % uint64(limit))
+}
+
+func validateShuffleState(playlist *PlaylistSpec) error {
+	if len(playlist.ShuffleOrder) == 0 {
+		return nil
+	}
+	if len(playlist.ShuffleOrder) != len(playlist.Tracks) || playlist.ShufflePos < 0 || playlist.ShufflePos >= len(playlist.ShuffleOrder) {
+		return fmt.Errorf("%w: invalid playlist shuffle state", ErrMultiroomInvalidCommand)
+	}
+	seen := make([]bool, len(playlist.Tracks))
+	for _, index := range playlist.ShuffleOrder {
+		if index < 0 || index >= len(seen) || seen[index] {
+			return fmt.Errorf("%w: invalid playlist shuffle order", ErrMultiroomInvalidCommand)
+		}
+		seen[index] = true
+	}
+	if playlist.ShuffleOrder[playlist.ShufflePos] != playlist.CurrentIndex {
+		return fmt.Errorf("%w: shuffle position does not match current_index", ErrMultiroomInvalidCommand)
+	}
+	return nil
 }
 
 func normalizeSpeakerIDs(members []string) []string {

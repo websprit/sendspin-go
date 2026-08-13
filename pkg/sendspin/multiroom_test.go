@@ -83,6 +83,116 @@ func TestMultiroomCoordinator_CreateUpdateDeleteGroup(t *testing.T) {
 	}
 }
 
+func TestMultiroomCoordinator_PlaylistAdvancesAndStopsAtEnd(t *testing.T) {
+	ctx := context.Background()
+	c := NewMultiroomCoordinator(MultiroomConfig{DefaultGroupID: "default"})
+
+	created, err := c.Apply(ctx, MultiroomCommand{
+		Type: MultiroomCommandCreateGroup,
+		Group: MultiroomGroupSpec{
+			ID: "kitchen",
+			Playlist: &PlaylistSpec{
+				Tracks: []SourceSpec{{URI: "one.mp3"}, {URI: "two.mp3"}},
+				Repeat: "off",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("create playlist group: %v", err)
+	}
+	group := created.Snapshot.Groups["kitchen"]
+	if group.Source.URI != "one.mp3" || group.Playlist == nil || group.Playlist.CurrentIndex != 0 {
+		t.Fatalf("initial playlist group = %+v", group)
+	}
+
+	advanced, err := c.Apply(ctx, MultiroomCommand{
+		Type:    MultiroomCommandControlPlayback,
+		GroupID: "kitchen",
+		Control: PlaybackControlTrackEnded,
+	})
+	if err != nil {
+		t.Fatalf("advance playlist: %v", err)
+	}
+	group = advanced.Snapshot.Groups["kitchen"]
+	if group.Source.URI != "two.mp3" || group.Playlist.CurrentIndex != 1 || group.PlaybackState != "playing" {
+		t.Fatalf("advanced playlist group = %+v", group)
+	}
+
+	ended, err := c.Apply(ctx, MultiroomCommand{
+		Type:    MultiroomCommandControlPlayback,
+		GroupID: "kitchen",
+		Control: PlaybackControlTrackEnded,
+	})
+	if err != nil {
+		t.Fatalf("end playlist: %v", err)
+	}
+	group = ended.Snapshot.Groups["kitchen"]
+	if group.Source.URI != "two.mp3" || group.Playlist.CurrentIndex != 1 || group.PlaybackState != "stopped" {
+		t.Fatalf("ended playlist group = %+v", group)
+	}
+}
+
+func TestMultiroomCoordinator_RejectsUnsupportedPlaylistControl(t *testing.T) {
+	c := NewMultiroomCoordinator(MultiroomConfig{DefaultGroupID: "default"})
+	_, err := c.Apply(context.Background(), MultiroomCommand{
+		Type: MultiroomCommandCreateGroup,
+		Group: MultiroomGroupSpec{ID: "music", Playlist: &PlaylistSpec{
+			Tracks: []SourceSpec{{URI: "one.mp3"}},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("create playlist: %v", err)
+	}
+	_, err = c.Apply(context.Background(), MultiroomCommand{
+		Type: MultiroomCommandControlPlayback, GroupID: "music", Control: "seek",
+	})
+	if !errors.Is(err, ErrMultiroomInvalidCommand) {
+		t.Fatalf("unsupported control error = %v, want ErrMultiroomInvalidCommand", err)
+	}
+}
+
+func TestMultiroomCoordinator_ShufflePersistsPermutationAndMovesBothDirections(t *testing.T) {
+	c := NewMultiroomCoordinator(MultiroomConfig{DefaultGroupID: "default"})
+	_, err := c.Apply(context.Background(), MultiroomCommand{
+		Type: MultiroomCommandCreateGroup,
+		Group: MultiroomGroupSpec{ID: "music", Playlist: &PlaylistSpec{
+			Tracks: []SourceSpec{{URI: "one.mp3"}, {URI: "two.mp3"}, {URI: "three.mp3"}},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("create playlist: %v", err)
+	}
+	shuffled, err := c.Apply(context.Background(), MultiroomCommand{
+		Type: MultiroomCommandControlPlayback, GroupID: "music", Control: PlaybackControlShuffle,
+	})
+	if err != nil {
+		t.Fatalf("shuffle: %v", err)
+	}
+	playlist := shuffled.Snapshot.Groups["music"].Playlist
+	if !playlist.Shuffle || len(playlist.ShuffleOrder) != 3 || playlist.ShuffleOrder[playlist.ShufflePos] != playlist.CurrentIndex {
+		t.Fatalf("shuffle state = %+v", playlist)
+	}
+	first := playlist.CurrentIndex
+	next, err := c.Apply(context.Background(), MultiroomCommand{
+		Type: MultiroomCommandControlPlayback, GroupID: "music", Control: PlaybackControlNext,
+	})
+	if err != nil {
+		t.Fatalf("next: %v", err)
+	}
+	if next.Snapshot.Groups["music"].Playlist.CurrentIndex == first {
+		t.Fatal("shuffle next did not change tracks")
+	}
+	previous, err := c.Apply(context.Background(), MultiroomCommand{
+		Type: MultiroomCommandControlPlayback, GroupID: "music", Control: PlaybackControlPrevious,
+	})
+	if err != nil {
+		t.Fatalf("previous: %v", err)
+	}
+	if previous.Snapshot.Groups["music"].Playlist.CurrentIndex != first {
+		t.Fatalf("shuffle previous index = %d, want %d", previous.Snapshot.Groups["music"].Playlist.CurrentIndex, first)
+	}
+}
+
 func TestMultiroomCoordinator_TopologyAssignsOfflineSpeakersAtomically(t *testing.T) {
 	ctx := context.Background()
 	c := NewMultiroomCoordinator(MultiroomConfig{DefaultGroupID: "default"})

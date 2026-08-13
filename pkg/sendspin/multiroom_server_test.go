@@ -206,3 +206,119 @@ func TestServerMultiroomPersistenceFailureLeavesStateAndRuntimeUnchanged(t *test
 		t.Fatal("prepared source was leaked after persistence failure")
 	}
 }
+
+func TestServerMultiroomPlaylistNextReplacesSourceForAllMembers(t *testing.T) {
+	defaultSource := &runtimeTestSource{value: 1, rate: 48000, channels: 2}
+	opened := make([]SourceSpec, 0, 2)
+	server, err := NewServer(ServerConfig{
+		Source: defaultSource,
+		SourceFactory: func(_ context.Context, spec SourceSpec) (AudioSource, error) {
+			opened = append(opened, spec)
+			value := int32(0x100)
+			if spec.URI == "two.mp3" {
+				value = 0x200
+			}
+			return &runtimeTestSource{value: value, rate: 48000, channels: 2}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer func() {
+		for _, runtime := range server.runtimes {
+			_ = runtime.Close()
+		}
+	}()
+
+	created, err := server.Multiroom().Apply(context.Background(), MultiroomCommand{
+		Type: MultiroomCommandCreateGroup,
+		Group: MultiroomGroupSpec{ID: "music", Playlist: &PlaylistSpec{
+			Tracks: []SourceSpec{{URI: "one.mp3"}, {URI: "two.mp3"}}, Repeat: "all",
+		}},
+	})
+	if err != nil {
+		t.Fatalf("create playlist: %v", err)
+	}
+	if got := opened[0]; got.URI != "one.mp3" || !got.SinglePass {
+		t.Fatalf("initial source spec = %+v", got)
+	}
+
+	client := newRuntimeTestClient("speaker-a")
+	server.clients[client.ID()] = client
+	runtime := server.multiroom.connectClient(client)
+	client.setGroupID(runtime.group.ID())
+	runtime.group.addClient(client)
+	waitForRuntimeCodec(t, client)
+	_, err = server.Multiroom().Apply(context.Background(), MultiroomCommand{
+		Type: MultiroomCommandReplaceMembers, GroupID: "music", Members: []string{client.ID()},
+	})
+	if err != nil {
+		t.Fatalf("assign member: %v", err)
+	}
+	waitForRuntimeCodec(t, client)
+
+	_, err = server.Multiroom().Apply(context.Background(), MultiroomCommand{
+		Type: MultiroomCommandControlPlayback, GroupID: "music", Control: PlaybackControlNext,
+	})
+	if err != nil {
+		t.Fatalf("next: %v", err)
+	}
+	if got := opened[len(opened)-1]; got.URI != "two.mp3" || !got.SinglePass {
+		t.Fatalf("next source spec = %+v", got)
+	}
+	if client.GroupID() != "music" {
+		t.Fatalf("client group = %q, want music", client.GroupID())
+	}
+	waitForRuntimeCodec(t, client)
+	server.runtimes["music"].streamAt(1000, false)
+	raw := (<-client.sendChan).([]byte)
+	if got := decodeRuntimeTestSample(raw); got != 0x200 {
+		t.Fatalf("sample after next = %#x, want %#x", got, 0x200)
+	}
+	if created.Snapshot.Groups["music"].Playlist.CurrentIndex != 0 {
+		t.Fatalf("created playlist changed unexpectedly: %+v", created.Snapshot.Groups["music"])
+	}
+}
+
+func TestServerMultiroomRepeatAndShuffleUpdateControllerRole(t *testing.T) {
+	server, err := NewServer(ServerConfig{
+		Source: &runtimeTestSource{rate: 48000, channels: 2},
+		SourceFactory: func(_ context.Context, spec SourceSpec) (AudioSource, error) {
+			return &runtimeTestSource{rate: 48000, channels: 2}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer func() {
+		for _, runtime := range server.runtimes {
+			_ = runtime.Close()
+		}
+	}()
+	_, err = server.Multiroom().Apply(context.Background(), MultiroomCommand{
+		Type: MultiroomCommandCreateGroup,
+		Group: MultiroomGroupSpec{ID: "music", Playlist: &PlaylistSpec{
+			Tracks: []SourceSpec{{URI: "one.mp3"}, {URI: "two.mp3"}},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("create playlist: %v", err)
+	}
+	controller := server.runtimes["music"].group.GetRole("controller").(*ControllerGroupRole)
+
+	_, err = server.Multiroom().Apply(context.Background(), MultiroomCommand{
+		Type: MultiroomCommandControlPlayback, GroupID: "music", Control: PlaybackControlRepeatAll,
+	})
+	if err != nil {
+		t.Fatalf("repeat all: %v", err)
+	}
+	_, err = server.Multiroom().Apply(context.Background(), MultiroomCommand{
+		Type: MultiroomCommandControlPlayback, GroupID: "music", Control: PlaybackControlShuffle,
+	})
+	if err != nil {
+		t.Fatalf("shuffle: %v", err)
+	}
+	if controller.Repeat() != "all" || !controller.Shuffle() {
+		t.Fatalf("controller state repeat=%q shuffle=%v", controller.Repeat(), controller.Shuffle())
+	}
+}

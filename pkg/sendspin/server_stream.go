@@ -3,6 +3,7 @@
 package sendspin
 
 import (
+	"context"
 	"encoding/binary"
 	"log"
 	"time"
@@ -46,7 +47,19 @@ func (s *Server) generateAndSendChunk() {
 	}
 	s.runtimesMu.RUnlock()
 	for _, runtime := range runtimes {
-		runtime.streamAt(currentTime, s.config.Debug)
+		if runtime.streamAt(currentTime, s.config.Debug) {
+			go s.handleTrackEnded(runtime.group.ID())
+		}
+	}
+}
+
+func (s *Server) handleTrackEnded(groupID string) {
+	if _, err := s.multiroom.Apply(context.Background(), MultiroomCommand{
+		Type:    MultiroomCommandControlPlayback,
+		GroupID: groupID,
+		Control: PlaybackControlTrackEnded,
+	}); err != nil {
+		log.Printf("Group %s failed to advance playlist after EOF: %v", groupID, err)
 	}
 }
 

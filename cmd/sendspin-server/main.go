@@ -111,6 +111,9 @@ func main() {
 			if spec.URI == "" {
 				return sendspin.NewTestTone(*testSampleRate, *testChannels), nil
 			}
+			if spec.SinglePass {
+				return server.NewSinglePassAudioSource(spec.URI)
+			}
 			return server.NewAudioSource(spec.URI)
 		},
 		ControlToken:   *controlToken,

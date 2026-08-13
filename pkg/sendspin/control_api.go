@@ -38,6 +38,10 @@ type controlTopologyRequest struct {
 	Topology map[string][]string `json:"topology"`
 }
 
+type controlPlaybackRequest struct {
+	Command PlaybackControl `json:"command"`
+}
+
 func registerControlAPI(mux *http.ServeMux, coordinator MultiroomCoordinator, token string) {
 	api := &controlAPIServer{
 		coordinator: coordinator,
@@ -145,7 +149,31 @@ func (api *controlAPIServer) handleGroupPath(w http.ResponseWriter, r *http.Requ
 		api.handleReplaceMembers(w, r, groupID)
 		return
 	}
+	if len(parts) == 2 && parts[1] == "control" && r.Method == http.MethodPost {
+		api.handlePlaybackControl(w, r, groupID)
+		return
+	}
 	api.writeError(w, r, http.StatusNotFound, "not_found", "group route not found", nil)
+}
+
+func (api *controlAPIServer) handlePlaybackControl(w http.ResponseWriter, r *http.Request, groupID string) {
+	var req controlPlaybackRequest
+	if err := decodeControlJSON(r, &req); err != nil {
+		api.writeError(w, r, http.StatusBadRequest, "bad_json", err.Error(), err)
+		return
+	}
+	result, err := api.apply(r, MultiroomCommand{
+		Type:             MultiroomCommandControlPlayback,
+		ExpectedRevision: expectedRevisionFromRequest(r),
+		IdempotencyKey:   strings.TrimSpace(r.Header.Get("Idempotency-Key")),
+		GroupID:          groupID,
+		Control:          req.Command,
+	})
+	if err != nil {
+		api.writeApplyError(w, r, err)
+		return
+	}
+	writeControlJSON(w, http.StatusOK, result.Revision, result)
 }
 
 func (api *controlAPIServer) handleUpdateGroup(w http.ResponseWriter, r *http.Request, groupID string) {

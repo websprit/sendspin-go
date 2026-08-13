@@ -37,6 +37,17 @@ type AudioSource interface {
 // If path is empty, returns a test tone generator
 // Automatically resamples to 48kHz if needed for Opus compatibility
 func NewAudioSource(pathOrURL string) (AudioSource, error) {
+	return newAudioSource(pathOrURL, true)
+}
+
+// NewSinglePassAudioSource opens a finite playlist track and reports io.EOF
+// instead of rewinding it. Playlist orchestration uses that boundary to move
+// every speaker in the group to the next track at the same stream timestamp.
+func NewSinglePassAudioSource(pathOrURL string) (AudioSource, error) {
+	return newAudioSource(pathOrURL, false)
+}
+
+func newAudioSource(pathOrURL string, loop bool) (AudioSource, error) {
 	if pathOrURL == "" {
 		return NewTestToneSource(), nil
 	}
@@ -67,12 +78,12 @@ func NewAudioSource(pathOrURL string) (AudioSource, error) {
 
 		switch ext {
 		case ".mp3":
-			source, err = NewMP3Source(pathOrURL)
+			source, err = newMP3Source(pathOrURL, loop)
 			if err != nil {
 				return nil, err
 			}
 		case ".flac":
-			source, err = NewFLACSource(pathOrURL)
+			source, err = newFLACSource(pathOrURL, loop)
 			if err != nil {
 				return nil, err
 			}
@@ -97,10 +108,15 @@ type MP3Source struct {
 	title      string
 	artist     string
 	album      string
+	loop       bool
 }
 
 // NewMP3Source creates a new MP3 audio source
 func NewMP3Source(filePath string) (*MP3Source, error) {
+	return newMP3Source(filePath, true)
+}
+
+func newMP3Source(filePath string, loop bool) (*MP3Source, error) {
 	f, err := os.Open(filePath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open MP3 file: %w", err)
@@ -125,6 +141,7 @@ func NewMP3Source(filePath string) (*MP3Source, error) {
 		title:      title,
 		artist:     "Unknown Artist",
 		album:      "Unknown Album",
+		loop:       loop,
 	}, nil
 }
 
@@ -147,6 +164,9 @@ func (s *MP3Source) Read(samples []int32) (int, error) {
 	}
 
 	if err == io.EOF {
+		if !s.loop {
+			return numSamples, io.EOF
+		}
 		if _, seekErr := s.file.Seek(0, 0); seekErr != nil {
 			return numSamples, fmt.Errorf("failed to seek to start: %w", seekErr)
 		}
@@ -179,6 +199,7 @@ type FLACSource struct {
 	title      string
 	artist     string
 	album      string
+	loop       bool
 
 	// Buffer for partial frames (FLAC frames may not align with chunk boundaries)
 	frameBuffer    []int32
@@ -187,6 +208,10 @@ type FLACSource struct {
 
 // NewFLACSource creates a new FLAC audio source
 func NewFLACSource(filePath string) (*FLACSource, error) {
+	return newFLACSource(filePath, true)
+}
+
+func newFLACSource(filePath string, loop bool) (*FLACSource, error) {
 	f, err := os.Open(filePath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open FLAC file: %w", err)
@@ -218,6 +243,7 @@ func NewFLACSource(filePath string) (*FLACSource, error) {
 		title:      title,
 		artist:     "Unknown Artist",
 		album:      "Unknown Album",
+		loop:       loop,
 	}, nil
 }
 
@@ -250,6 +276,9 @@ func (s *FLACSource) Read(samples []int32) (int, error) {
 		frame, err := s.stream.ParseNext()
 		if err != nil {
 			if err == io.EOF {
+				if !s.loop {
+					return samplesRead, io.EOF
+				}
 				if _, seekErr := s.file.Seek(0, 0); seekErr != nil {
 					return samplesRead, fmt.Errorf("failed to seek to start: %w", seekErr)
 				}

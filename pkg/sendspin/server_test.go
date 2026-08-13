@@ -691,9 +691,8 @@ func TestServer_ControllerCommandEndToEnd(t *testing.T) {
 	}
 }
 
-// TestServer_ActivateRolesDefaultsToPlayerMetadata confirms backward
-// compat: when ServerConfig.SupportedRoles is nil, activateRoles still
-// accepts "player" and "metadata" and rejects unknown families.
+// TestServer_ActivateRolesDefault confirms the server's built-in group roles
+// are advertised even when SupportedRoles uses its backward-compatible default.
 func TestServer_ActivateRolesDefault(t *testing.T) {
 	s, err := NewServer(ServerConfig{
 		Port:   0,
@@ -706,13 +705,13 @@ func TestServer_ActivateRolesDefault(t *testing.T) {
 
 	got := s.activateRoles([]string{"player@v1", "metadata@v1", "controller@v1", "artwork@v1"})
 
-	want := map[string]bool{"player@v1": true, "metadata@v1": true}
+	want := map[string]bool{"player@v1": true, "metadata@v1": true, "controller@v1": true}
 	gotSet := make(map[string]bool)
 	for _, r := range got {
 		gotSet[r] = true
 	}
 	if len(gotSet) != len(want) {
-		t.Errorf("activateRoles default = %v, want player+metadata only", got)
+		t.Errorf("activateRoles default = %v, want player+metadata+controller", got)
 	}
 	for r := range want {
 		if !gotSet[r] {

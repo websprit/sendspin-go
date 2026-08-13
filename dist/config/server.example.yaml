@@ -44,6 +44,10 @@
 #   audio: "https://stream.radiofrance.fr/fip/fip.m3u8"
 # audio: ""
 
+# Multiple tracks are configured through the authenticated /api/v1 group API,
+# not directly in this YAML file. Set multiroom_state below to persist playlist
+# tracks, current position, repeat mode, and shuffle state across restarts.
+
 # ---------------------------------------------------------------------------
 # Runtime / logging
 # ---------------------------------------------------------------------------
@@ -60,3 +64,11 @@
 
 # Enable verbose debug logging.
 # debug: false
+
+# Persist multiroom groups and playlists as an atomic JSON snapshot.
+# multiroom_state: "/var/lib/sendspin/multiroom.json"
+
+# Require this bearer token for all /api/v1 playlist and topology controls.
+# Generate a strong random value before exposing the service beyond an isolated
+# development LAN.
+# control_token: "replace-with-a-strong-random-token"

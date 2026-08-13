@@ -14,7 +14,9 @@ func TestJSONMultiroomStoreRoundTripForcesSpeakersOffline(t *testing.T) {
 	want := MultiroomSnapshot{
 		Revision: 4, DefaultGroupID: "default",
 		Groups: map[string]MultiroomGroupSnapshot{
-			"default": {ID: "default", Name: "Default", PlaybackState: "playing", Members: []string{"speaker-a"}},
+			"default": {ID: "default", Name: "Default", Source: SourceSpec{URI: "two.mp3"}, Playlist: &PlaylistSpec{
+				Tracks: []SourceSpec{{URI: "one.mp3"}, {URI: "two.mp3"}}, CurrentIndex: 1, Repeat: "all",
+			}, PlaybackState: "playing", Members: []string{"speaker-a"}},
 		},
 		Speakers: map[string]MultiroomSpeakerSnapshot{
 			"speaker-a": {ID: "speaker-a", Name: "Kitchen", GroupID: "default", Online: true},
@@ -29,6 +31,9 @@ func TestJSONMultiroomStoreRoundTripForcesSpeakersOffline(t *testing.T) {
 	}
 	if got.Revision != want.Revision || got.Groups["default"].Name != "Default" {
 		t.Fatalf("snapshot = %+v", got)
+	}
+	if playlist := got.Groups["default"].Playlist; playlist == nil || playlist.CurrentIndex != 1 || playlist.Tracks[1].URI != "two.mp3" {
+		t.Fatalf("playlist round trip = %+v", playlist)
 	}
 	if got.Speakers["speaker-a"].Online {
 		t.Fatal("persisted speaker was restored as online")

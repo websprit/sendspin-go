@@ -53,22 +53,42 @@ func (m *serverMultiroomCoordinator) Apply(ctx context.Context, cmd MultiroomCom
 		}
 	}
 
+	candidate, err := m.preview(ctx, cmd)
+	if err != nil {
+		return MultiroomResult{}, err
+	}
+
 	var prepared AudioSource
 	var preparedGroupID string
-	if cmd.Type == MultiroomCommandCreateGroup ||
-		(cmd.Type == MultiroomCommandUpdateGroup && (cmd.Group.Source.Kind != "" || cmd.Group.Source.URI != "")) {
+	for id, spec := range candidate.Snapshot.Groups {
+		m.server.runtimesMu.RLock()
+		runtime := m.server.runtimes[id]
+		needsSource := runtime == nil || runtime.sourceSpec != spec.Source
+		m.server.runtimesMu.RUnlock()
+		if id == strings.TrimSpace(cmd.GroupID) && candidate.Snapshot.Groups[id].PlaybackState == "playing" {
+			switch cmd.Control {
+			case PlaybackControlNext, PlaybackControlPrevious:
+				needsSource = true
+			case PlaybackControlPlay:
+				needsSource = runtime != nil && runtime.group.PlaybackState() == "stopped"
+			case PlaybackControlTrackEnded:
+				needsSource = candidate.Snapshot.Groups[id].Playlist != nil && candidate.Snapshot.Groups[id].PlaybackState == "playing"
+			}
+		}
+		if !needsSource {
+			continue
+		}
+		if preparedGroupID != "" {
+			return MultiroomResult{}, fmt.Errorf("%w: one command cannot replace multiple group sources", ErrMultiroomInvalidCommand)
+		}
 		if m.sourceFactory == nil {
 			return MultiroomResult{}, ErrSourceFactoryUnavailable
 		}
-		var err error
-		prepared, err = m.sourceFactory(ctx, cmd.Group.Source)
+		prepared, err = m.sourceFactory(ctx, spec.Source)
 		if err != nil {
 			return MultiroomResult{}, fmt.Errorf("open group source: %w", err)
 		}
-		preparedGroupID = cmd.GroupID
-		if cmd.Type == MultiroomCommandCreateGroup {
-			preparedGroupID = cmd.Group.ID
-		}
+		preparedGroupID = id
 	}
 	closePrepared := true
 	defer func() {
@@ -79,10 +99,6 @@ func (m *serverMultiroomCoordinator) Apply(ctx context.Context, cmd MultiroomCom
 
 	m.server.topologyMu.Lock()
 	defer m.server.topologyMu.Unlock()
-	candidate, err := m.preview(ctx, cmd)
-	if err != nil {
-		return MultiroomResult{}, err
-	}
 	if err := m.validateReconcile(candidate.Snapshot, preparedGroupID, prepared); err != nil {
 		return MultiroomResult{}, err
 	}
@@ -135,12 +151,12 @@ func (m *serverMultiroomCoordinator) reconcile(snapshot MultiroomSnapshot, prepa
 	for id, spec := range snapshot.Groups {
 		runtime := m.server.runtimes[id]
 		if runtime == nil {
-			runtime = newGroupRuntime(id, spec.Name, spec.Source, prepared, m.server.getClockMicros)
+			runtime = newGroupRuntime(id, spec.Name, spec.Source, prepared, m.server.getClockMicros, m.server.controllerConfig(id, spec.Playlist))
 			m.server.runtimes[id] = runtime
 			preparedConsumed = true
-		} else if id == preparedGroupID && prepared != nil && runtime.sourceSpec != spec.Source {
+		} else if id == preparedGroupID && prepared != nil {
 			members := runtime.group.Clients()
-			replacement := newGroupRuntime(id, spec.Name, spec.Source, prepared, m.server.getClockMicros)
+			replacement := newGroupRuntime(id, spec.Name, spec.Source, prepared, m.server.getClockMicros, m.server.controllerConfig(id, spec.Playlist))
 			for _, client := range members {
 				runtime.group.removeClient(client)
 				transitionClientGroup(client, id, true)
@@ -155,6 +171,10 @@ func (m *serverMultiroomCoordinator) reconcile(snapshot MultiroomSnapshot, prepa
 		runtime.name = spec.Name
 		runtime.mu.Unlock()
 		runtime.group.SetPlaybackState(spec.PlaybackState)
+		if controller, ok := runtime.group.GetRole("controller").(*ControllerGroupRole); ok && spec.Playlist != nil {
+			controller.SetRepeat(spec.Playlist.Repeat)
+			controller.SetShuffle(spec.Playlist.Shuffle)
+		}
 	}
 
 	for id, runtime := range m.server.runtimes {
