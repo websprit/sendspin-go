@@ -297,10 +297,22 @@ curl -X POST http://SERVER:8927/api/v1/groups/whole-home/control \
   -H 'Authorization: Bearer YOUR_TOKEN' \
   -H 'Content-Type: application/json' \
   -d '{"command":"next"}'
+
+# Absolute seek to 45 seconds; use seek_relative with a positive or negative
+# position_ms to move forward or backward from the live source position.
+curl -X POST http://SERVER:8927/api/v1/groups/whole-home/control \
+  -H 'Authorization: Bearer YOUR_TOKEN' \
+  -H 'Content-Type: application/json' \
+  -d '{"command":"seek","position_ms":45000}'
 ```
 
 Playback commands are `play`, `pause`, `stop`, `next`, `previous`,
-`repeat_off`, `repeat_one`, `repeat_all`, `shuffle`, and `unshuffle`. Playlist
+`repeat_off`, `repeat_one`, `repeat_all`, `shuffle`, `unshuffle`, `seek`, and
+`seek_relative`. Local MP3 and FLAC files support seeking; HTTP and HLS live
+streams return `400 invalid_command`. Library users must configure
+`ServerConfig.SourceFactory` for seek so the server can prepare a positioned
+replacement before atomically restarting the whole group; the CLI configures
+this automatically. Playlist
 state (`tracks`, `current_index`, `repeat`, and `shuffle`) appears in snapshots
 and is stored by `--multiroom-state`. Sendspin controller-role clients can send
 the same commands through `client/command`.

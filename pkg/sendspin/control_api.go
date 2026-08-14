@@ -39,7 +39,8 @@ type controlTopologyRequest struct {
 }
 
 type controlPlaybackRequest struct {
-	Command PlaybackControl `json:"command"`
+	Command    PlaybackControl `json:"command"`
+	PositionMS *int64          `json:"position_ms,omitempty"`
 }
 
 func registerControlAPI(mux *http.ServeMux, coordinator MultiroomCoordinator, token string) {
@@ -168,6 +169,7 @@ func (api *controlAPIServer) handlePlaybackControl(w http.ResponseWriter, r *htt
 		IdempotencyKey:   strings.TrimSpace(r.Header.Get("Idempotency-Key")),
 		GroupID:          groupID,
 		Control:          req.Command,
+		PositionMS:       req.PositionMS,
 	})
 	if err != nil {
 		api.writeApplyError(w, r, err)

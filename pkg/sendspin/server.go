@@ -170,6 +170,17 @@ func NewServer(config ServerConfig) (*Server, error) {
 				return nil, fmt.Errorf("restore group %q source: %w", id, err)
 			}
 		}
+		if groupSpec.PositionMS > 0 {
+			seekable, ok := source.(SeekableAudioSource)
+			if !ok {
+				_ = source.Close()
+				return nil, fmt.Errorf("restore group %q: source does not support seeking", id)
+			}
+			if _, err := seekable.SeekMS(groupSpec.PositionMS); err != nil {
+				_ = source.Close()
+				return nil, fmt.Errorf("restore group %q position: %w", id, err)
+			}
+		}
 		runtime := newGroupRuntime(id, groupSpec.Name, groupSpec.Source, source, s.getClockMicros, s.controllerConfig(id, groupSpec.Playlist))
 		runtime.group.SetPlaybackState(groupSpec.PlaybackState)
 		s.runtimes[id] = runtime

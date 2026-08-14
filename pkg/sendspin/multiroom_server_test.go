@@ -9,6 +9,30 @@ import (
 	"testing"
 )
 
+type seekableRuntimeTestSource struct {
+	runtimeTestSource
+	positionMS int64
+	durationMS int64
+	seekErr    error
+}
+
+func (s *seekableRuntimeTestSource) SeekMS(positionMS int64) (int64, error) {
+	if s.seekErr != nil {
+		return s.positionMS, s.seekErr
+	}
+	if positionMS < 0 {
+		positionMS = 0
+	}
+	if s.durationMS > 0 && positionMS > s.durationMS {
+		positionMS = s.durationMS
+	}
+	s.positionMS = positionMS
+	return positionMS, nil
+}
+
+func (s *seekableRuntimeTestSource) PositionMS() int64 { return s.positionMS }
+func (s *seekableRuntimeTestSource) DurationMS() int64 { return s.durationMS }
+
 type failingMultiroomStore struct{}
 
 func (failingMultiroomStore) Load(context.Context) (MultiroomSnapshot, error) {
@@ -121,6 +145,164 @@ func TestServerMultiroomRequiresFactoryForAdditionalGroup(t *testing.T) {
 		t.Fatal("group was committed even though its source could not be opened")
 	}
 }
+
+func TestServerMultiroomSeekRebuildsTheWholeGroupAtOnePosition(t *testing.T) {
+	defaultSource := &seekableRuntimeTestSource{runtimeTestSource: runtimeTestSource{rate: 48000, channels: 2}, durationMS: 120000}
+	var opened []*seekableRuntimeTestSource
+	server, err := NewServer(ServerConfig{
+		Source: defaultSource,
+		SourceFactory: func(_ context.Context, _ SourceSpec) (AudioSource, error) {
+			source := &seekableRuntimeTestSource{runtimeTestSource: runtimeTestSource{rate: 48000, channels: 2}, durationMS: 120000}
+			opened = append(opened, source)
+			return source, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer server.defaultRuntime.Close()
+	snapshot, err := server.Multiroom().Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	groupID := snapshot.DefaultGroupID
+
+	result, err := server.Multiroom().Apply(context.Background(), MultiroomCommand{
+		Type: MultiroomCommandControlPlayback, GroupID: groupID, Control: PlaybackControlSeek, PositionMS: int64Pointer(45000),
+	})
+	if err != nil {
+		t.Fatalf("seek: %v", err)
+	}
+	if len(opened) != 1 || opened[0].PositionMS() != 45000 {
+		t.Fatalf("prepared sources = %d, position = %d", len(opened), opened[0].PositionMS())
+	}
+	if got := result.Snapshot.Groups[groupID].PositionMS; got != 45000 {
+		t.Fatalf("snapshot position = %d, want 45000", got)
+	}
+}
+
+func TestServerMultiroomSeekWhilePausedPreparesResumePosition(t *testing.T) {
+	defaultSource := &seekableRuntimeTestSource{runtimeTestSource: runtimeTestSource{rate: 48000, channels: 2}, durationMS: 120000}
+	var opened []*seekableRuntimeTestSource
+	server, err := NewServer(ServerConfig{
+		Source: defaultSource,
+		SourceFactory: func(_ context.Context, _ SourceSpec) (AudioSource, error) {
+			source := &seekableRuntimeTestSource{runtimeTestSource: runtimeTestSource{rate: 48000, channels: 2}, durationMS: 120000}
+			opened = append(opened, source)
+			return source, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer server.defaultRuntime.Close()
+	snapshot, _ := server.Multiroom().Snapshot(context.Background())
+	groupID := snapshot.DefaultGroupID
+	if _, err := server.Multiroom().Apply(context.Background(), MultiroomCommand{
+		Type: MultiroomCommandControlPlayback, GroupID: groupID, Control: PlaybackControlPause,
+	}); err != nil {
+		t.Fatalf("pause: %v", err)
+	}
+	result, err := server.Multiroom().Apply(context.Background(), MultiroomCommand{
+		Type: MultiroomCommandControlPlayback, GroupID: groupID, Control: PlaybackControlSeek, PositionMS: int64Pointer(30000),
+	})
+	if err != nil {
+		t.Fatalf("seek while paused: %v", err)
+	}
+	if len(opened) != 1 || opened[0].PositionMS() != 30000 {
+		t.Fatalf("prepared sources = %d, position = %d", len(opened), opened[0].PositionMS())
+	}
+	if got := result.Snapshot.Groups[groupID].PlaybackState; got != "paused" {
+		t.Fatalf("playback state = %q, want paused", got)
+	}
+}
+
+func TestServerMultiroomFailedSeekClosesPreparedSource(t *testing.T) {
+	prepared := &seekableRuntimeTestSource{
+		runtimeTestSource: runtimeTestSource{rate: 48000, channels: 2},
+		durationMS:        120000,
+		seekErr:           errors.New("decoder seek failed"),
+	}
+	server, err := NewServer(ServerConfig{
+		Source: &seekableRuntimeTestSource{runtimeTestSource: runtimeTestSource{rate: 48000, channels: 2}, durationMS: 120000},
+		SourceFactory: func(context.Context, SourceSpec) (AudioSource, error) {
+			return prepared, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer server.defaultRuntime.Close()
+	snapshot, _ := server.Multiroom().Snapshot(context.Background())
+	_, err = server.Multiroom().Apply(context.Background(), MultiroomCommand{
+		Type: MultiroomCommandControlPlayback, GroupID: snapshot.DefaultGroupID, Control: PlaybackControlSeek, PositionMS: int64Pointer(10000),
+	})
+	if err == nil {
+		t.Fatal("seek succeeded despite decoder error")
+	}
+	if !prepared.closed {
+		t.Fatal("prepared source was not closed after seek failure")
+	}
+}
+
+func TestServerMultiroomUnsupportedSeekClosesPreparedSource(t *testing.T) {
+	prepared := &runtimeTestSource{rate: 48000, channels: 2}
+	server, err := NewServer(ServerConfig{
+		Source: &seekableRuntimeTestSource{runtimeTestSource: runtimeTestSource{rate: 48000, channels: 2}, durationMS: 120000},
+		SourceFactory: func(context.Context, SourceSpec) (AudioSource, error) {
+			return prepared, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer server.defaultRuntime.Close()
+	snapshot, _ := server.Multiroom().Snapshot(context.Background())
+	_, err = server.Multiroom().Apply(context.Background(), MultiroomCommand{
+		Type: MultiroomCommandControlPlayback, GroupID: snapshot.DefaultGroupID, Control: PlaybackControlSeek, PositionMS: int64Pointer(10000),
+	})
+	if !errors.Is(err, ErrMultiroomInvalidCommand) {
+		t.Fatalf("seek error = %v, want invalid command", err)
+	}
+	if !prepared.closed {
+		t.Fatal("non-seekable prepared source was not closed")
+	}
+}
+
+func TestServerMultiroomRelativeSeekIdempotentReplayDoesNotMoveAgain(t *testing.T) {
+	defaultSource := &seekableRuntimeTestSource{runtimeTestSource: runtimeTestSource{rate: 48000, channels: 2}, durationMS: 120000, positionMS: 30000}
+	server, err := NewServer(ServerConfig{
+		Source: defaultSource,
+		SourceFactory: func(context.Context, SourceSpec) (AudioSource, error) {
+			return &seekableRuntimeTestSource{runtimeTestSource: runtimeTestSource{rate: 48000, channels: 2}, durationMS: 120000}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer server.defaultRuntime.Close()
+	snapshot, _ := server.Multiroom().Snapshot(context.Background())
+	cmd := MultiroomCommand{
+		Type: MultiroomCommandControlPlayback, GroupID: snapshot.DefaultGroupID, Control: PlaybackControlSeekRelative,
+		PositionMS: int64Pointer(10000), IdempotencyKey: "relative-once",
+	}
+	first, err := server.Multiroom().Apply(context.Background(), cmd)
+	if err != nil {
+		t.Fatalf("first seek: %v", err)
+	}
+	second, err := server.Multiroom().Apply(context.Background(), cmd)
+	if err != nil {
+		t.Fatalf("replay seek: %v", err)
+	}
+	if !second.IdempotentReplay || second.Revision != first.Revision {
+		t.Fatalf("replay = %+v, first revision = %d", second, first.Revision)
+	}
+	if got := second.Snapshot.Groups[snapshot.DefaultGroupID].PositionMS; got != 40000 {
+		t.Fatalf("replayed position = %d, want 40000", got)
+	}
+}
+
+func int64Pointer(value int64) *int64 { return &value }
 
 func TestNewServerRestoresPersistedGroupsAndAssignments(t *testing.T) {
 	store := NewJSONMultiroomStore(filepath.Join(t.TempDir(), "multiroom.json"))

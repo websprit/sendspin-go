@@ -101,14 +101,16 @@ func newAudioSource(pathOrURL string, loop bool) (AudioSource, error) {
 
 // MP3Source reads from an MP3 file
 type MP3Source struct {
-	file       *os.File
-	decoder    *mp3.Decoder
-	sampleRate int
-	channels   int
-	title      string
-	artist     string
-	album      string
-	loop       bool
+	file            *os.File
+	decoder         *mp3.Decoder
+	sampleRate      int
+	channels        int
+	title           string
+	artist          string
+	album           string
+	loop            bool
+	positionSamples int64
+	durationMS      int64
 }
 
 // NewMP3Source creates a new MP3 audio source
@@ -142,6 +144,7 @@ func newMP3Source(filePath string, loop bool) (*MP3Source, error) {
 		artist:     "Unknown Artist",
 		album:      "Unknown Album",
 		loop:       loop,
+		durationMS: decoder.Length() * 1000 / int64(decoder.SampleRate()*2*2),
 	}, nil
 }
 
@@ -156,6 +159,7 @@ func (s *MP3Source) Read(samples []int32) (int, error) {
 
 	// Convert bytes to int16, then scale to 24-bit range
 	numSamples := n / 2
+	s.positionSamples += int64(numSamples)
 	for i := 0; i < numSamples; i++ {
 		sample16 := int16(binary.LittleEndian.Uint16(buf[i*2 : i*2+2]))
 		// Left-shift by 8 to convert 16-bit range to 24-bit range
@@ -175,6 +179,7 @@ func (s *MP3Source) Read(samples []int32) (int, error) {
 			return numSamples, fmt.Errorf("failed to create new decoder: %w", decErr)
 		}
 		s.decoder = newDecoder
+		s.positionSamples = 0
 	}
 
 	return numSamples, nil
@@ -189,17 +194,41 @@ func (s *MP3Source) Close() error {
 	return s.file.Close()
 }
 
+func (s *MP3Source) SeekMS(positionMS int64) (int64, error) {
+	if positionMS < 0 {
+		positionMS = 0
+	}
+	if s.durationMS > 0 && positionMS >= s.durationMS {
+		positionMS = s.durationMS - 1
+	}
+	byteOffset := positionMS * int64(s.sampleRate*s.channels*2) / 1000
+	byteOffset -= byteOffset % int64(s.channels*2)
+	actualBytes, err := s.decoder.Seek(byteOffset, io.SeekStart)
+	if err != nil {
+		return s.PositionMS(), err
+	}
+	s.positionSamples = actualBytes / 2
+	return s.PositionMS(), nil
+}
+
+func (s *MP3Source) PositionMS() int64 {
+	return s.positionSamples * 1000 / int64(s.sampleRate*s.channels)
+}
+func (s *MP3Source) DurationMS() int64 { return s.durationMS }
+
 // FLACSource reads from a FLAC file
 type FLACSource struct {
-	file       *os.File
-	stream     *flac.Stream
-	sampleRate int
-	channels   int
-	bitDepth   int
-	title      string
-	artist     string
-	album      string
-	loop       bool
+	file            *os.File
+	stream          *flac.Stream
+	sampleRate      int
+	channels        int
+	bitDepth        int
+	title           string
+	artist          string
+	album           string
+	loop            bool
+	positionSamples int64
+	durationMS      int64
 
 	// Buffer for partial frames (FLAC frames may not align with chunk boundaries)
 	frameBuffer    []int32
@@ -217,7 +246,7 @@ func newFLACSource(filePath string, loop bool) (*FLACSource, error) {
 		return nil, fmt.Errorf("failed to open FLAC file: %w", err)
 	}
 
-	stream, err := flac.New(f)
+	stream, err := flac.NewSeek(f)
 	if err != nil {
 		f.Close()
 		return nil, fmt.Errorf("failed to decode FLAC: %w", err)
@@ -244,6 +273,7 @@ func newFLACSource(filePath string, loop bool) (*FLACSource, error) {
 		artist:     "Unknown Artist",
 		album:      "Unknown Album",
 		loop:       loop,
+		durationMS: int64(info.NSamples) * 1000 / int64(sampleRate),
 	}, nil
 }
 
@@ -260,6 +290,7 @@ func (s *FLACSource) Read(samples []int32) (int, error) {
 
 		copy(samples[samplesRead:], s.frameBuffer[s.frameBufferPos:s.frameBufferPos+toCopy])
 		samplesRead += toCopy
+		s.positionSamples += int64(toCopy)
 		s.frameBufferPos += toCopy
 
 		if samplesRead >= len(samples) {
@@ -282,11 +313,12 @@ func (s *FLACSource) Read(samples []int32) (int, error) {
 				if _, seekErr := s.file.Seek(0, 0); seekErr != nil {
 					return samplesRead, fmt.Errorf("failed to seek to start: %w", seekErr)
 				}
-				newStream, decErr := flac.New(s.file)
+				newStream, decErr := flac.NewSeek(s.file)
 				if decErr != nil {
 					return samplesRead, fmt.Errorf("failed to create new stream: %w", decErr)
 				}
 				s.stream = newStream
+				s.positionSamples = 0
 				s.frameBuffer = nil
 				s.frameBufferPos = 0
 				continue
@@ -333,6 +365,7 @@ func (s *FLACSource) Read(samples []int32) (int, error) {
 
 		copy(samples[samplesRead:], frameSamples[:toCopy])
 		samplesRead += toCopy
+		s.positionSamples += int64(toCopy)
 
 		// Buffer leftover samples — FLAC frames don't align with chunk boundaries
 		if toCopy < frameSize {
@@ -353,6 +386,32 @@ func (s *FLACSource) Metadata() (string, string, string) {
 func (s *FLACSource) Close() error {
 	return s.file.Close()
 }
+
+func (s *FLACSource) SeekMS(positionMS int64) (int64, error) {
+	if positionMS < 0 {
+		positionMS = 0
+	}
+	if s.durationMS > 0 && positionMS > s.durationMS {
+		positionMS = s.durationMS
+	}
+	targetSample := uint64(positionMS) * uint64(s.sampleRate) / 1000
+	if s.stream.Info.NSamples > 0 && targetSample >= s.stream.Info.NSamples {
+		targetSample = s.stream.Info.NSamples - 1
+	}
+	actualSample, err := s.stream.Seek(targetSample)
+	if err != nil {
+		return s.PositionMS(), err
+	}
+	s.frameBuffer = nil
+	s.frameBufferPos = 0
+	s.positionSamples = int64(actualSample) * int64(s.channels)
+	return s.PositionMS(), nil
+}
+
+func (s *FLACSource) PositionMS() int64 {
+	return s.positionSamples * 1000 / int64(s.sampleRate*s.channels)
+}
+func (s *FLACSource) DurationMS() int64 { return s.durationMS }
 
 // HTTPMP3Source streams MP3 from an HTTP URL
 type HTTPMP3Source struct {

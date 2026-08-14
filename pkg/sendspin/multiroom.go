@@ -73,17 +73,19 @@ type PlaylistSpec struct {
 type PlaybackControl string
 
 const (
-	PlaybackControlPlay       PlaybackControl = "play"
-	PlaybackControlPause      PlaybackControl = "pause"
-	PlaybackControlStop       PlaybackControl = "stop"
-	PlaybackControlNext       PlaybackControl = "next"
-	PlaybackControlPrevious   PlaybackControl = "previous"
-	PlaybackControlTrackEnded PlaybackControl = "track_ended"
-	PlaybackControlRepeatOff  PlaybackControl = "repeat_off"
-	PlaybackControlRepeatOne  PlaybackControl = "repeat_one"
-	PlaybackControlRepeatAll  PlaybackControl = "repeat_all"
-	PlaybackControlShuffle    PlaybackControl = "shuffle"
-	PlaybackControlUnshuffle  PlaybackControl = "unshuffle"
+	PlaybackControlPlay         PlaybackControl = "play"
+	PlaybackControlPause        PlaybackControl = "pause"
+	PlaybackControlStop         PlaybackControl = "stop"
+	PlaybackControlNext         PlaybackControl = "next"
+	PlaybackControlPrevious     PlaybackControl = "previous"
+	PlaybackControlTrackEnded   PlaybackControl = "track_ended"
+	PlaybackControlRepeatOff    PlaybackControl = "repeat_off"
+	PlaybackControlRepeatOne    PlaybackControl = "repeat_one"
+	PlaybackControlRepeatAll    PlaybackControl = "repeat_all"
+	PlaybackControlShuffle      PlaybackControl = "shuffle"
+	PlaybackControlUnshuffle    PlaybackControl = "unshuffle"
+	PlaybackControlSeek         PlaybackControl = "seek"
+	PlaybackControlSeekRelative PlaybackControl = "seek_relative"
 )
 
 type MultiroomGroupSpec struct {
@@ -112,6 +114,7 @@ type MultiroomGroupSnapshot struct {
 	Source        SourceSpec    `json:"source,omitempty"`
 	Playlist      *PlaylistSpec `json:"playlist,omitempty"`
 	PlaybackState string        `json:"playback_state"`
+	PositionMS    int64         `json:"position_ms"`
 	Members       []string      `json:"members"`
 }
 
@@ -123,14 +126,16 @@ type MultiroomSnapshot struct {
 }
 
 type MultiroomCommand struct {
-	Type             MultiroomCommandType `json:"type"`
-	ExpectedRevision *uint64              `json:"expected_revision,omitempty"`
-	IdempotencyKey   string               `json:"idempotency_key,omitempty"`
-	GroupID          string               `json:"group_id,omitempty"`
-	Group            MultiroomGroupSpec   `json:"group,omitempty"`
-	Members          []string             `json:"members,omitempty"`
-	Topology         map[string][]string  `json:"topology,omitempty"`
-	Control          PlaybackControl      `json:"control,omitempty"`
+	Type               MultiroomCommandType `json:"type"`
+	ExpectedRevision   *uint64              `json:"expected_revision,omitempty"`
+	IdempotencyKey     string               `json:"idempotency_key,omitempty"`
+	GroupID            string               `json:"group_id,omitempty"`
+	Group              MultiroomGroupSpec   `json:"group,omitempty"`
+	Members            []string             `json:"members,omitempty"`
+	Topology           map[string][]string  `json:"topology,omitempty"`
+	Control            PlaybackControl      `json:"control,omitempty"`
+	PositionMS         *int64               `json:"position_ms,omitempty"`
+	ResolvedPositionMS *int64               `json:"-"`
 }
 
 type MultiroomResult struct {
@@ -171,6 +176,7 @@ type multiroomGroupState struct {
 	Source        SourceSpec
 	Playlist      *PlaylistSpec
 	PlaybackState string
+	PositionMS    int64
 	Members       map[string]struct{}
 }
 
@@ -356,10 +362,12 @@ func (c *multiroomCoordinator) applyLocked(cmd MultiroomCommand) (MultiroomEvent
 		if cmd.Group.Source.Kind != "" || cmd.Group.Source.URI != "" {
 			group.Source = cmd.Group.Source
 			group.Playlist = nil
+			group.PositionMS = 0
 		}
 		if cmd.Group.Playlist != nil {
 			group.Playlist = clonePlaylist(cmd.Group.Playlist)
 			group.Source = effectiveSource(SourceSpec{}, group.Playlist)
+			group.PositionMS = 0
 		}
 		if playback := strings.TrimSpace(cmd.Group.PlaybackState); playback != "" {
 			group.PlaybackState = playback
@@ -373,7 +381,13 @@ func (c *multiroomCoordinator) applyLocked(cmd MultiroomCommand) (MultiroomEvent
 		if !ok {
 			return "", "", fmt.Errorf("%w: group %q", ErrMultiroomNotFound, id)
 		}
-		if err := applyPlaybackControl(&group, cmd.Control); err != nil {
+		control := cmd.Control
+		positionMS := cmd.PositionMS
+		if cmd.ResolvedPositionMS != nil {
+			control = PlaybackControlSeek
+			positionMS = cmd.ResolvedPositionMS
+		}
+		if err := applyPlaybackControl(&group, control, positionMS); err != nil {
 			return "", "", err
 		}
 		c.groups[id] = group
@@ -500,6 +514,7 @@ func (c *multiroomCoordinator) snapshotLocked() MultiroomSnapshot {
 			Source:        group.Source,
 			Playlist:      clonePlaylist(group.Playlist),
 			PlaybackState: group.PlaybackState,
+			PositionMS:    group.PositionMS,
 			Members:       sortedSet(group.Members),
 		}
 	}
@@ -574,7 +589,7 @@ func (c *multiroomCoordinator) restoreSnapshot(snapshot MultiroomSnapshot) error
 		if err := validateGroupPatch(MultiroomGroupSpec{Source: group.Source, Playlist: group.Playlist, PlaybackState: playback}); err != nil {
 			return err
 		}
-		groups[id] = multiroomGroupState{ID: id, Name: group.Name, Source: effectiveSource(group.Source, group.Playlist), Playlist: clonePlaylist(group.Playlist), PlaybackState: playback, Members: members}
+		groups[id] = multiroomGroupState{ID: id, Name: group.Name, Source: effectiveSource(group.Source, group.Playlist), Playlist: clonePlaylist(group.Playlist), PlaybackState: playback, PositionMS: group.PositionMS, Members: members}
 	}
 	speakers := make(map[string]MultiroomSpeakerSnapshot, len(snapshot.Speakers))
 	for id, speaker := range snapshot.Speakers {
@@ -612,6 +627,8 @@ func sameIdempotentCommand(a, b MultiroomCommand) bool {
 	b.ExpectedRevision = nil
 	a.IdempotencyKey = ""
 	b.IdempotencyKey = ""
+	a.ResolvedPositionMS = nil
+	b.ResolvedPositionMS = nil
 	return reflect.DeepEqual(a, b)
 }
 
@@ -703,7 +720,7 @@ func clonePlaylist(playlist *PlaylistSpec) *PlaylistSpec {
 	return &copy
 }
 
-func applyPlaybackControl(group *multiroomGroupState, control PlaybackControl) error {
+func applyPlaybackControl(group *multiroomGroupState, control PlaybackControl, positionMS *int64) error {
 	switch control {
 	case PlaybackControlPlay:
 		group.PlaybackState = "playing"
@@ -713,6 +730,20 @@ func applyPlaybackControl(group *multiroomGroupState, control PlaybackControl) e
 		return nil
 	case PlaybackControlStop:
 		group.PlaybackState = "stopped"
+		group.PositionMS = 0
+		return nil
+	case PlaybackControlSeek, PlaybackControlSeekRelative:
+		if positionMS == nil {
+			return fmt.Errorf("%w: position_ms is required for %q", ErrMultiroomInvalidCommand, control)
+		}
+		target := *positionMS
+		if control == PlaybackControlSeekRelative {
+			target += group.PositionMS
+		}
+		if target < 0 {
+			target = 0
+		}
+		group.PositionMS = target
 		return nil
 	}
 	if group.Playlist == nil || len(group.Playlist.Tracks) == 0 {
@@ -723,10 +754,13 @@ func applyPlaybackControl(group *multiroomGroupState, control PlaybackControl) e
 	case PlaybackControlNext:
 		playlist.CurrentIndex = nextPlaylistIndex(playlist)
 		group.PlaybackState = "playing"
+		group.PositionMS = 0
 	case PlaybackControlPrevious:
 		playlist.CurrentIndex = previousPlaylistIndex(playlist)
 		group.PlaybackState = "playing"
+		group.PositionMS = 0
 	case PlaybackControlTrackEnded:
+		group.PositionMS = 0
 		switch playlist.Repeat {
 		case "one":
 			// Reopen the same source from the beginning.

@@ -93,6 +93,49 @@ func TestControlAPI_PlaylistTransportControls(t *testing.T) {
 	}
 }
 
+func TestControlAPI_SeekControls(t *testing.T) {
+	handler := newControlAPITestHandler(t, "")
+	resp := controlAPIRequest(t, handler, http.MethodPost, "/api/v1/groups", `{"id":"kitchen","source":{"uri":"song.mp3"}}`, nil)
+	if resp.Code != http.StatusCreated {
+		t.Fatalf("create status = %d, body %s", resp.Code, resp.Body.String())
+	}
+
+	resp = controlAPIRequest(t, handler, http.MethodPost, "/api/v1/groups/kitchen/control", `{"command":"seek","position_ms":45000}`, nil)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("seek status = %d, body %s", resp.Code, resp.Body.String())
+	}
+	var result MultiroomResult
+	if err := json.Unmarshal(resp.Body.Bytes(), &result); err != nil {
+		t.Fatalf("decode seek result: %v", err)
+	}
+	if got := result.Snapshot.Groups["kitchen"].PositionMS; got != 45000 {
+		t.Fatalf("position_ms = %d, want 45000", got)
+	}
+
+	resp = controlAPIRequest(t, handler, http.MethodPost, "/api/v1/groups/kitchen/control", `{"command":"seek_relative","position_ms":-10000}`, nil)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("relative seek status = %d, body %s", resp.Code, resp.Body.String())
+	}
+	if err := json.Unmarshal(resp.Body.Bytes(), &result); err != nil {
+		t.Fatalf("decode relative seek result: %v", err)
+	}
+	if got := result.Snapshot.Groups["kitchen"].PositionMS; got != 35000 {
+		t.Fatalf("relative position_ms = %d, want 35000", got)
+	}
+}
+
+func TestControlAPI_PositionCanOnlyChangeThroughSeekControl(t *testing.T) {
+	handler := newControlAPITestHandler(t, "")
+	resp := controlAPIRequest(t, handler, http.MethodPost, "/api/v1/groups", `{"id":"kitchen","source":{"uri":"song.mp3"}}`, nil)
+	if resp.Code != http.StatusCreated {
+		t.Fatalf("create status = %d, body %s", resp.Code, resp.Body.String())
+	}
+	resp = controlAPIRequest(t, handler, http.MethodPatch, "/api/v1/groups/kitchen", `{"position_ms":10000}`, nil)
+	if resp.Code != http.StatusBadRequest {
+		t.Fatalf("patch position status = %d, want 400, body %s", resp.Code, resp.Body.String())
+	}
+}
+
 func TestControlAPI_TopologyConflictAndIdempotencyHeaders(t *testing.T) {
 	handler := newControlAPITestHandler(t, "")
 

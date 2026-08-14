@@ -199,6 +199,16 @@ func (r *groupRuntime) Close() error {
 	return r.source.Close()
 }
 
+func (r *groupRuntime) positionMS() (int64, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	seekable, ok := r.source.(SeekableAudioSource)
+	if !ok {
+		return 0, false
+	}
+	return seekable.PositionMS(), true
+}
+
 func resetClientStream(c *ServerClient) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

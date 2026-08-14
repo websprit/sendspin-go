@@ -28,7 +28,22 @@ type serverMultiroomCoordinator struct {
 func (m *serverMultiroomCoordinator) Snapshot(ctx context.Context) (MultiroomSnapshot, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.state.Snapshot(ctx)
+	snapshot, err := m.state.Snapshot(ctx)
+	if err != nil {
+		return MultiroomSnapshot{}, err
+	}
+	m.server.runtimesMu.RLock()
+	defer m.server.runtimesMu.RUnlock()
+	for id, runtime := range m.server.runtimes {
+		positionMS, ok := runtime.positionMS()
+		if !ok {
+			continue
+		}
+		group := snapshot.Groups[id]
+		group.PositionMS = positionMS
+		snapshot.Groups[id] = group
+	}
+	return snapshot, nil
 }
 
 func (m *serverMultiroomCoordinator) Subscribe(ctx context.Context, afterRevision uint64) (<-chan MultiroomEvent, error) {
@@ -52,7 +67,26 @@ func (m *serverMultiroomCoordinator) Apply(ctx context.Context, cmd MultiroomCom
 			return result, nil
 		}
 	}
-
+	if cmd.Control == PlaybackControlSeekRelative {
+		if cmd.PositionMS == nil {
+			return MultiroomResult{}, fmt.Errorf("%w: position_ms is required for %q", ErrMultiroomInvalidCommand, cmd.Control)
+		}
+		m.server.runtimesMu.RLock()
+		runtime := m.server.runtimes[strings.TrimSpace(cmd.GroupID)]
+		m.server.runtimesMu.RUnlock()
+		if runtime == nil {
+			return MultiroomResult{}, fmt.Errorf("%w: group %q", ErrMultiroomNotFound, cmd.GroupID)
+		}
+		positionMS, ok := runtime.positionMS()
+		if !ok {
+			return MultiroomResult{}, fmt.Errorf("%w: group source does not support seeking", ErrMultiroomInvalidCommand)
+		}
+		target := positionMS + *cmd.PositionMS
+		if target < 0 {
+			target = 0
+		}
+		cmd.ResolvedPositionMS = &target
+	}
 	candidate, err := m.preview(ctx, cmd)
 	if err != nil {
 		return MultiroomResult{}, err
@@ -60,12 +94,18 @@ func (m *serverMultiroomCoordinator) Apply(ctx context.Context, cmd MultiroomCom
 
 	var prepared AudioSource
 	var preparedGroupID string
+	closePrepared := true
+	defer func() {
+		if closePrepared && prepared != nil {
+			_ = prepared.Close()
+		}
+	}()
 	for id, spec := range candidate.Snapshot.Groups {
 		m.server.runtimesMu.RLock()
 		runtime := m.server.runtimes[id]
 		needsSource := runtime == nil || runtime.sourceSpec != spec.Source
 		m.server.runtimesMu.RUnlock()
-		if id == strings.TrimSpace(cmd.GroupID) && candidate.Snapshot.Groups[id].PlaybackState == "playing" {
+		if id == strings.TrimSpace(cmd.GroupID) {
 			switch cmd.Control {
 			case PlaybackControlNext, PlaybackControlPrevious:
 				needsSource = true
@@ -73,6 +113,8 @@ func (m *serverMultiroomCoordinator) Apply(ctx context.Context, cmd MultiroomCom
 				needsSource = runtime != nil && runtime.group.PlaybackState() == "stopped"
 			case PlaybackControlTrackEnded:
 				needsSource = candidate.Snapshot.Groups[id].Playlist != nil && candidate.Snapshot.Groups[id].PlaybackState == "playing"
+			case PlaybackControlSeek, PlaybackControlSeekRelative:
+				needsSource = true
 			}
 		}
 		if !needsSource {
@@ -89,14 +131,26 @@ func (m *serverMultiroomCoordinator) Apply(ctx context.Context, cmd MultiroomCom
 			return MultiroomResult{}, fmt.Errorf("open group source: %w", err)
 		}
 		preparedGroupID = id
-	}
-	closePrepared := true
-	defer func() {
-		if closePrepared && prepared != nil {
-			_ = prepared.Close()
+		if (cmd.Control == PlaybackControlSeek || cmd.Control == PlaybackControlSeekRelative) && id == strings.TrimSpace(cmd.GroupID) {
+			seekable, ok := prepared.(SeekableAudioSource)
+			if !ok {
+				return MultiroomResult{}, fmt.Errorf("%w: group source does not support seeking", ErrMultiroomInvalidCommand)
+			}
+			target := cmd.PositionMS
+			if cmd.ResolvedPositionMS != nil {
+				target = cmd.ResolvedPositionMS
+			}
+			actual, seekErr := seekable.SeekMS(*target)
+			if seekErr != nil {
+				return MultiroomResult{}, fmt.Errorf("seek group source: %w", seekErr)
+			}
+			cmd.ResolvedPositionMS = &actual
+			candidate, err = m.preview(ctx, cmd)
+			if err != nil {
+				return MultiroomResult{}, err
+			}
 		}
-	}()
-
+	}
 	m.server.topologyMu.Lock()
 	defer m.server.topologyMu.Unlock()
 	if err := m.validateReconcile(candidate.Snapshot, preparedGroupID, prepared); err != nil {

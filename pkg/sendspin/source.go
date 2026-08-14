@@ -20,3 +20,12 @@ type AudioSource interface {
 	// Close closes the audio source
 	Close() error
 }
+
+// SeekableAudioSource is implemented by finite sources that can reposition
+// playback. Positions are milliseconds from the start of the current track.
+type SeekableAudioSource interface {
+	AudioSource
+	SeekMS(positionMS int64) (actualPositionMS int64, err error)
+	PositionMS() int64
+	DurationMS() int64
+}
