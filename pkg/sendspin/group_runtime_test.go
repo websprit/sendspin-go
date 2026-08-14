@@ -70,6 +70,12 @@ func (s *runtimeTestSource) Close() error {
 	return nil
 }
 
+func (s *runtimeTestSource) isClosed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
+}
+
 func newRuntimeTestClient(id string) *ServerClient {
 	return &ServerClient{
 		id:    id,
@@ -81,6 +87,12 @@ func newRuntimeTestClient(id string) *ServerClient {
 		sendChan: make(chan interface{}, 16),
 		done:     make(chan struct{}),
 	}
+}
+
+func newRuntimeTestMetadataClient(id string) *ServerClient {
+	c := newRuntimeTestClient(id)
+	c.roles = []string{"player@v1", "metadata@v1"}
+	return c
 }
 
 func waitForRuntimeCodec(t *testing.T, c *ServerClient) {
@@ -212,5 +224,119 @@ func TestGroupRuntimeRetriesOneZeroLengthRead(t *testing.T) {
 	}
 	if source.reads != 2 {
 		t.Fatalf("source reads = %d, want one immediate retry", source.reads)
+	}
+}
+
+func TestComputePlayAheadMsUsesClientCapacityBounds(t *testing.T) {
+	if got, want := computePlayAheadMs(nil, 48000, 2), BufferAheadMs; got != want {
+		t.Fatalf("no clients play-ahead = %d, want %d", got, want)
+	}
+
+	large := newRuntimeTestClient("large")
+	large.capabilities.BufferCapacity = 2_000_000
+	large.codec = "pcm"
+	if got, want := computePlayAheadMs([]*ServerClient{large}, 48000, 2), MaxDynamicPlayAheadMs; got != want {
+		t.Fatalf("large capacity play-ahead = %d, want %d", got, want)
+	}
+
+	small := newRuntimeTestClient("small")
+	small.capabilities.BufferCapacity = 1024
+	small.codec = "pcm"
+	if got, want := computePlayAheadMs([]*ServerClient{large, small}, 48000, 2), ChunkDurationMs; got != want {
+		t.Fatalf("smallest group capacity play-ahead = %d, want %d", got, want)
+	}
+}
+
+func TestGroupRuntimeCompatiblePreloadSwapKeepsStreamOpenAndRefreshesMetadata(t *testing.T) {
+	current := &runtimeTestSource{value: 0x10200, rate: 48000, channels: 2}
+	next := &runtimeTestSource{value: 0x20400, rate: 48000, channels: 2}
+	runtime := newGroupRuntime("playlist", "Playlist", SourceSpec{URI: "one.mp3"}, current, func() int64 { return 99 }, nil)
+	defer runtime.Close()
+
+	client := newRuntimeTestMetadataClient("speaker")
+	transitionClientGroup(client, runtime.group.ID(), false)
+	runtime.group.addClient(client)
+	waitForRuntimeCodec(t, client)
+
+	if err := runtime.setPreloadedSource(SourceSpec{URI: "two.mp3"}, next); err != nil {
+		t.Fatalf("set preload: %v", err)
+	}
+	if !runtime.canSwapToPreloaded(SourceSpec{URI: "two.mp3"}) {
+		t.Fatal("compatible preload was not considered swappable")
+	}
+	if !runtime.swapToPreloaded(SourceSpec{URI: "two.mp3"}) {
+		t.Fatal("compatible preload was not swapped")
+	}
+
+	if !current.isClosed() {
+		t.Fatal("old source was not closed after preload swap")
+	}
+	if next.isClosed() {
+		t.Fatal("new active source was closed during preload swap")
+	}
+
+	foundMetadata := false
+	for len(client.sendChan) > 0 {
+		raw := <-client.sendChan
+		msg, ok := raw.(protocol.Message)
+		if !ok {
+			t.Fatalf("unexpected binary/control payload after swap: %T", raw)
+		}
+		switch msg.Type {
+		case "server/state":
+			foundMetadata = true
+		case "stream/start", "stream/end", "stream/clear":
+			t.Fatalf("preload swap sent %s, want stream continuity", msg.Type)
+		}
+	}
+	if !foundMetadata {
+		t.Fatal("metadata was not refreshed after preload swap")
+	}
+}
+
+func TestGroupRuntimeIncompatiblePreloadDoesNotSwap(t *testing.T) {
+	current := &runtimeTestSource{rate: 48000, channels: 2}
+	next := &runtimeTestSource{rate: 44100, channels: 2}
+	runtime := newGroupRuntime("playlist", "Playlist", SourceSpec{URI: "one.mp3"}, current, func() int64 { return 0 }, nil)
+	defer runtime.Close()
+
+	if err := runtime.setPreloadedSource(SourceSpec{URI: "two.mp3"}, next); err != nil {
+		t.Fatalf("set preload: %v", err)
+	}
+	if runtime.canSwapToPreloaded(SourceSpec{URI: "two.mp3"}) {
+		t.Fatal("incompatible sample rate preload was considered swappable")
+	}
+	if runtime.swapToPreloaded(SourceSpec{URI: "two.mp3"}) {
+		t.Fatal("incompatible preload swapped")
+	}
+	if current.isClosed() {
+		t.Fatal("current source was closed by rejected preload")
+	}
+}
+
+func TestGroupRuntimeClosesReplacedAndOwnedPreloads(t *testing.T) {
+	current := &runtimeTestSource{rate: 48000, channels: 2}
+	first := &runtimeTestSource{rate: 48000, channels: 2}
+	second := &runtimeTestSource{rate: 48000, channels: 2}
+	runtime := newGroupRuntime("playlist", "Playlist", SourceSpec{URI: "one.mp3"}, current, func() int64 { return 0 }, nil)
+
+	if err := runtime.setPreloadedSource(SourceSpec{URI: "two.mp3"}, first); err != nil {
+		t.Fatalf("set first preload: %v", err)
+	}
+	if err := runtime.setPreloadedSource(SourceSpec{URI: "three.mp3"}, second); err != nil {
+		t.Fatalf("replace preload: %v", err)
+	}
+	if !first.isClosed() {
+		t.Fatal("replaced preload was not closed")
+	}
+	if second.isClosed() {
+		t.Fatal("active preload closed too early")
+	}
+
+	if err := runtime.Close(); err != nil {
+		t.Fatalf("close runtime: %v", err)
+	}
+	if !current.isClosed() || !second.isClosed() {
+		t.Fatalf("runtime close did not close current/preload: current=%v preload=%v", current.isClosed(), second.isClosed())
 	}
 }

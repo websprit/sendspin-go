@@ -102,9 +102,23 @@ type ServerCommandMessage struct {
 }
 
 type PlayerCommand struct {
-	Command string `json:"command"` // "volume" or "mute"
-	Volume  int    `json:"volume,omitempty"`
-	Mute    bool   `json:"mute,omitempty"`
+	Command       string `json:"command"` // "volume", "mute", or "set_static_delay"
+	Volume        int    `json:"volume,omitempty"`
+	Mute          bool   `json:"mute,omitempty"`
+	StaticDelayMS int    `json:"static_delay_ms,omitempty"`
+}
+
+func (c PlayerCommand) MarshalJSON() ([]byte, error) {
+	fields := map[string]any{"command": c.Command}
+	switch c.Command {
+	case "volume":
+		fields["volume"] = c.Volume
+	case "mute":
+		fields["mute"] = c.Mute
+	case "set_static_delay":
+		fields["static_delay_ms"] = c.StaticDelayMS
+	}
+	return json.Marshal(fields)
 }
 
 type StreamStartPlayer struct {

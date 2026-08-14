@@ -12,10 +12,18 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/Sendspin/sendspin-go/pkg/protocol"
 	"github.com/gorilla/websocket"
+)
+
+var (
+	ErrSpeakerControlOffline     = errors.New("speaker offline")
+	ErrSpeakerControlUnsupported = errors.New("speaker unsupported command")
 )
 
 type controlAPIError struct {
@@ -26,8 +34,38 @@ type controlAPIError struct {
 
 type controlAPIServer struct {
 	coordinator MultiroomCoordinator
+	library     *Library
 	token       string
+	startedAt   time.Time
 	upgrader    websocket.Upgrader
+}
+
+type observabilitySnapshot struct {
+	Revision       uint64
+	SpeakersTotal  int
+	SpeakersOnline int
+	GroupsTotal    int
+	GroupsPlaying  int
+	LibraryTracks  int
+	Groups         []diagnosticsGroup `json:"groups"`
+}
+
+type diagnosticsGroup struct {
+	ID            string     `json:"id"`
+	PlaybackState string     `json:"playback_state"`
+	MemberCount   int        `json:"member_count"`
+	CurrentSource SourceSpec `json:"current_source"`
+	PositionMS    int64      `json:"position_ms"`
+}
+
+type diagnosticsResponse struct {
+	Revision       uint64             `json:"revision"`
+	SpeakersTotal  int                `json:"speakers_total"`
+	SpeakersOnline int                `json:"speakers_online"`
+	GroupsTotal    int                `json:"groups_total"`
+	GroupsPlaying  int                `json:"groups_playing"`
+	LibraryTracks  int                `json:"library_tracks"`
+	Groups         []diagnosticsGroup `json:"groups"`
 }
 
 type controlMembersRequest struct {
@@ -43,20 +81,61 @@ type controlPlaybackRequest struct {
 	PositionMS *int64          `json:"position_ms,omitempty"`
 }
 
-func registerControlAPI(mux *http.ServeMux, coordinator MultiroomCoordinator, token string) {
+type controlSpeakerCommandSender interface {
+	SendSpeakerCommand(context.Context, string, protocol.PlayerCommand) error
+}
+
+type controlSpeakerControlRequest struct {
+	Command       string `json:"command"`
+	Volume        *int   `json:"volume,omitempty"`
+	Mute          *bool  `json:"mute,omitempty"`
+	StaticDelayMS *int   `json:"static_delay_ms,omitempty"`
+}
+
+type SpeakerControlTarget struct {
+	SpeakerID string                 `json:"speaker_id"`
+	Command   protocol.PlayerCommand `json:"command"`
+}
+
+type SpeakerControlFailure struct {
+	SpeakerID string `json:"speaker_id"`
+	Code      string `json:"code"`
+	Message   string `json:"message"`
+}
+
+type GroupSpeakerControlResult struct {
+	GroupID  string                  `json:"group_id"`
+	Command  protocol.PlayerCommand  `json:"command"`
+	Targets  []string                `json:"targets"`
+	Failures []SpeakerControlFailure `json:"failures"`
+}
+
+func registerControlAPI(mux *http.ServeMux, coordinator MultiroomCoordinator, token string, libraries ...*Library) {
+	var library *Library
+	if len(libraries) != 0 {
+		library = libraries[0]
+	}
 	api := &controlAPIServer{
 		coordinator: coordinator,
+		library:     library,
 		token:       strings.TrimSpace(token),
+		startedAt:   time.Now(),
 		upgrader: websocket.Upgrader{
 			CheckOrigin: sameOriginOrNativeClient,
 		},
 	}
+	mux.Handle("/healthz", http.HandlerFunc(api.handleHealthz))
 	mux.Handle("/api/v1/", api)
 }
 
 func (api *controlAPIServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if api.token != "" && subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+api.token)) != 1 {
 		api.writeError(w, r, http.StatusUnauthorized, "unauthorized", "missing or invalid bearer token", nil)
+		return
+	}
+	path := strings.TrimPrefix(r.URL.Path, "/api/v1")
+	if path == "/diagnostics" && r.Method != http.MethodGet {
+		api.writeError(w, r, http.StatusNotFound, "not_found", "control API route not found", nil)
 		return
 	}
 	if r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch {
@@ -68,21 +147,152 @@ func (api *controlAPIServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	}
 
-	path := strings.TrimPrefix(r.URL.Path, "/api/v1")
 	switch {
 	case path == "/snapshot" && r.Method == http.MethodGet:
 		api.handleSnapshot(w, r)
+	case path == "/diagnostics" && r.Method == http.MethodGet:
+		api.handleDiagnostics(w, r)
+	case path == "/library/tracks" && r.Method == http.MethodGet:
+		api.handleLibraryTracks(w, r)
+	case strings.HasPrefix(path, "/library/tracks/") && strings.HasSuffix(path, "/artwork") && r.Method == http.MethodGet:
+		api.handleLibraryTrackArtwork(w, r, strings.TrimPrefix(path, "/library/tracks/"))
 	case path == "/groups" && r.Method == http.MethodPost:
 		api.handleCreateGroup(w, r)
 	case path == "/topology" && r.Method == http.MethodPut:
 		api.handleReplaceTopology(w, r)
 	case path == "/events" && r.Method == http.MethodGet:
 		api.handleEvents(w, r)
+	case strings.HasPrefix(path, "/speakers/"):
+		api.handleSpeakerPath(w, r, strings.TrimPrefix(path, "/speakers/"))
 	case strings.HasPrefix(path, "/groups/"):
 		api.handleGroupPath(w, r, strings.TrimPrefix(path, "/groups/"))
 	default:
 		api.writeError(w, r, http.StatusNotFound, "not_found", "control API route not found", nil)
 	}
+}
+
+func (api *controlAPIServer) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.NotFound(w, r)
+		return
+	}
+	revision := api.currentRevision(r.Context())
+	writeControlJSON(w, http.StatusOK, revision, struct {
+		Status        string  `json:"status"`
+		UptimeSeconds float64 `json:"uptime_seconds"`
+		Revision      uint64  `json:"revision"`
+	}{
+		Status:        "ok",
+		UptimeSeconds: api.uptimeSeconds(),
+		Revision:      revision,
+	})
+}
+
+func (api *controlAPIServer) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
+	observed, err := api.observabilitySnapshot(r.Context())
+	if err != nil {
+		api.writeError(w, r, http.StatusInternalServerError, "diagnostics_failed", err.Error(), err)
+		return
+	}
+	writeControlJSON(w, http.StatusOK, observed.Revision, diagnosticsResponse{
+		Revision:       observed.Revision,
+		SpeakersTotal:  observed.SpeakersTotal,
+		SpeakersOnline: observed.SpeakersOnline,
+		GroupsTotal:    observed.GroupsTotal,
+		GroupsPlaying:  observed.GroupsPlaying,
+		LibraryTracks:  observed.LibraryTracks,
+		Groups:         observed.Groups,
+	})
+}
+
+func (api *controlAPIServer) observabilitySnapshot(ctx context.Context) (observabilitySnapshot, error) {
+	snapshot, err := api.coordinator.Snapshot(ctx)
+	if err != nil {
+		return observabilitySnapshot{}, err
+	}
+	observed := observabilitySnapshot{
+		Revision:      snapshot.Revision,
+		SpeakersTotal: len(snapshot.Speakers),
+		GroupsTotal:   len(snapshot.Groups),
+		Groups:        make([]diagnosticsGroup, 0, len(snapshot.Groups)),
+	}
+	for _, speaker := range snapshot.Speakers {
+		if speaker.Online {
+			observed.SpeakersOnline++
+		}
+	}
+	for _, group := range snapshot.Groups {
+		if group.PlaybackState == "playing" {
+			observed.GroupsPlaying++
+		}
+		observed.Groups = append(observed.Groups, diagnosticsGroup{
+			ID:            group.ID,
+			PlaybackState: group.PlaybackState,
+			MemberCount:   len(group.Members),
+			CurrentSource: group.Source,
+			PositionMS:    group.PositionMS,
+		})
+	}
+	sort.Slice(observed.Groups, func(i, j int) bool {
+		return observed.Groups[i].ID < observed.Groups[j].ID
+	})
+	if api.library != nil {
+		tracks, err := api.library.Tracks("")
+		if err != nil {
+			return observabilitySnapshot{}, err
+		}
+		observed.LibraryTracks = len(tracks)
+	}
+	return observed, nil
+}
+
+func (api *controlAPIServer) uptimeSeconds() float64 {
+	if api.startedAt.IsZero() {
+		return 0
+	}
+	return time.Since(api.startedAt).Seconds()
+}
+
+func (api *controlAPIServer) handleLibraryTracks(w http.ResponseWriter, r *http.Request) {
+	if api.library == nil {
+		writeControlJSON(w, http.StatusOK, api.currentRevision(r.Context()), struct {
+			Tracks []LibraryTrack `json:"tracks"`
+		}{Tracks: []LibraryTrack{}})
+		return
+	}
+	tracks, err := api.library.Tracks(r.URL.Query().Get("query"))
+	if err != nil {
+		api.writeError(w, r, http.StatusInternalServerError, "library_scan_failed", err.Error(), err)
+		return
+	}
+	writeControlJSON(w, http.StatusOK, api.currentRevision(r.Context()), struct {
+		Tracks []LibraryTrack `json:"tracks"`
+	}{Tracks: tracks})
+}
+
+func (api *controlAPIServer) handleLibraryTrackArtwork(w http.ResponseWriter, r *http.Request, suffix string) {
+	if api.library == nil {
+		api.writeError(w, r, http.StatusNotFound, "artwork_not_found", "track artwork was not found", nil)
+		return
+	}
+	id := strings.TrimSuffix(strings.Trim(suffix, "/"), "/artwork")
+	if id == "" || strings.Contains(id, "/") {
+		api.writeError(w, r, http.StatusNotFound, "artwork_not_found", "track artwork was not found", nil)
+		return
+	}
+	data, contentType, ok, err := api.library.Artwork(id)
+	if err != nil {
+		api.writeError(w, r, http.StatusInternalServerError, "library_artwork_failed", err.Error(), err)
+		return
+	}
+	if !ok {
+		api.writeError(w, r, http.StatusNotFound, "artwork_not_found", "track artwork was not found", nil)
+		return
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", "private, max-age=300")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
 }
 
 func sameOriginOrNativeClient(r *http.Request) bool {
@@ -154,7 +364,174 @@ func (api *controlAPIServer) handleGroupPath(w http.ResponseWriter, r *http.Requ
 		api.handlePlaybackControl(w, r, groupID)
 		return
 	}
+	if len(parts) == 2 && parts[1] == "speaker-control" && r.Method == http.MethodPost {
+		api.handleGroupSpeakerControl(w, r, groupID)
+		return
+	}
 	api.writeError(w, r, http.StatusNotFound, "not_found", "group route not found", nil)
+}
+
+func (api *controlAPIServer) handleSpeakerPath(w http.ResponseWriter, r *http.Request, suffix string) {
+	parts := strings.Split(strings.Trim(suffix, "/"), "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] != "control" {
+		api.writeError(w, r, http.StatusNotFound, "not_found", "speaker route not found", nil)
+		return
+	}
+	if r.Method != http.MethodPost {
+		api.writeError(w, r, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed for speaker", nil)
+		return
+	}
+	api.handleSpeakerControl(w, r, parts[0])
+}
+
+func (api *controlAPIServer) handleSpeakerControl(w http.ResponseWriter, r *http.Request, speakerID string) {
+	cmd, ok := api.decodeSpeakerControlCommand(w, r)
+	if !ok {
+		return
+	}
+	snapshot, err := api.coordinator.Snapshot(r.Context())
+	if err != nil {
+		api.writeError(w, r, http.StatusInternalServerError, "internal_error", err.Error(), err)
+		return
+	}
+	speaker, exists := snapshot.Speakers[speakerID]
+	if !exists {
+		api.writeError(w, r, http.StatusNotFound, "speaker_not_found", fmt.Sprintf("speaker %q was not found", speakerID), nil)
+		return
+	}
+	if !speaker.Online {
+		api.writeError(w, r, http.StatusNotFound, "speaker_offline", fmt.Sprintf("speaker %q is offline", speakerID), nil)
+		return
+	}
+	sender, ok := api.coordinator.(controlSpeakerCommandSender)
+	if !ok {
+		api.writeError(w, r, http.StatusServiceUnavailable, "speaker_control_unavailable", "speaker command dispatch is unavailable", nil)
+		return
+	}
+	if err := sender.SendSpeakerCommand(r.Context(), speakerID, cmd); err != nil {
+		api.writeSpeakerControlError(w, r, speakerID, err)
+		return
+	}
+	writeControlJSON(w, http.StatusOK, snapshot.Revision, SpeakerControlTarget{SpeakerID: speakerID, Command: cmd})
+}
+
+func (api *controlAPIServer) handleGroupSpeakerControl(w http.ResponseWriter, r *http.Request, groupID string) {
+	cmd, ok := api.decodeSpeakerControlCommand(w, r)
+	if !ok {
+		return
+	}
+	snapshot, err := api.coordinator.Snapshot(r.Context())
+	if err != nil {
+		api.writeError(w, r, http.StatusInternalServerError, "internal_error", err.Error(), err)
+		return
+	}
+	group, exists := snapshot.Groups[groupID]
+	if !exists {
+		api.writeError(w, r, http.StatusNotFound, "not_found", fmt.Sprintf("group %q was not found", groupID), nil)
+		return
+	}
+	sender, ok := api.coordinator.(controlSpeakerCommandSender)
+	if !ok {
+		api.writeError(w, r, http.StatusServiceUnavailable, "speaker_control_unavailable", "speaker command dispatch is unavailable", nil)
+		return
+	}
+	result := GroupSpeakerControlResult{
+		GroupID:  groupID,
+		Command:  cmd,
+		Targets:  make([]string, 0, len(group.Members)),
+		Failures: make([]SpeakerControlFailure, 0),
+	}
+	for _, speakerID := range group.Members {
+		speaker, exists := snapshot.Speakers[speakerID]
+		if !exists || !speaker.Online {
+			result.Failures = append(result.Failures, SpeakerControlFailure{
+				SpeakerID: speakerID,
+				Code:      "speaker_offline",
+				Message:   fmt.Sprintf("speaker %q is offline", speakerID),
+			})
+			continue
+		}
+		if err := sender.SendSpeakerCommand(r.Context(), speakerID, cmd); err != nil {
+			result.Failures = append(result.Failures, speakerControlFailure(speakerID, err))
+			continue
+		}
+		result.Targets = append(result.Targets, speakerID)
+	}
+	writeControlJSON(w, http.StatusOK, snapshot.Revision, result)
+}
+
+func (api *controlAPIServer) decodeSpeakerControlCommand(w http.ResponseWriter, r *http.Request) (protocol.PlayerCommand, bool) {
+	var req controlSpeakerControlRequest
+	if err := decodeControlJSON(r, &req); err != nil {
+		api.writeError(w, r, http.StatusBadRequest, "bad_json", err.Error(), err)
+		return protocol.PlayerCommand{}, false
+	}
+	cmd, err := req.playerCommand()
+	if err != nil {
+		api.writeError(w, r, http.StatusBadRequest, "invalid_command", err.Error(), err)
+		return protocol.PlayerCommand{}, false
+	}
+	return cmd, true
+}
+
+func (req controlSpeakerControlRequest) playerCommand() (protocol.PlayerCommand, error) {
+	switch req.Command {
+	case "volume":
+		if req.Volume == nil {
+			return protocol.PlayerCommand{}, fmt.Errorf("volume is required for volume command")
+		}
+		if *req.Volume < 0 || *req.Volume > 100 {
+			return protocol.PlayerCommand{}, fmt.Errorf("volume must be between 0 and 100")
+		}
+		if req.Mute != nil || req.StaticDelayMS != nil {
+			return protocol.PlayerCommand{}, fmt.Errorf("volume command accepts only volume")
+		}
+		return protocol.PlayerCommand{Command: req.Command, Volume: *req.Volume}, nil
+	case "mute":
+		if req.Mute == nil {
+			return protocol.PlayerCommand{}, fmt.Errorf("mute is required for mute command")
+		}
+		if req.Volume != nil || req.StaticDelayMS != nil {
+			return protocol.PlayerCommand{}, fmt.Errorf("mute command accepts only mute")
+		}
+		return protocol.PlayerCommand{Command: req.Command, Mute: *req.Mute}, nil
+	case "set_static_delay":
+		if req.StaticDelayMS == nil {
+			return protocol.PlayerCommand{}, fmt.Errorf("static_delay_ms is required for set_static_delay command")
+		}
+		if *req.StaticDelayMS < 0 || *req.StaticDelayMS > 5000 {
+			return protocol.PlayerCommand{}, fmt.Errorf("static_delay_ms must be between 0 and 5000")
+		}
+		if req.Volume != nil || req.Mute != nil {
+			return protocol.PlayerCommand{}, fmt.Errorf("set_static_delay command accepts only static_delay_ms")
+		}
+		return protocol.PlayerCommand{Command: req.Command, StaticDelayMS: *req.StaticDelayMS}, nil
+	default:
+		return protocol.PlayerCommand{}, fmt.Errorf("unsupported speaker command %q", req.Command)
+	}
+}
+
+func (api *controlAPIServer) writeSpeakerControlError(w http.ResponseWriter, r *http.Request, speakerID string, err error) {
+	failure := speakerControlFailure(speakerID, err)
+	switch failure.Code {
+	case "unsupported_command":
+		api.writeError(w, r, http.StatusConflict, failure.Code, failure.Message, err)
+	case "speaker_offline":
+		api.writeError(w, r, http.StatusNotFound, failure.Code, failure.Message, err)
+	default:
+		api.writeError(w, r, http.StatusServiceUnavailable, failure.Code, failure.Message, err)
+	}
+}
+
+func speakerControlFailure(speakerID string, err error) SpeakerControlFailure {
+	switch {
+	case errors.Is(err, ErrSpeakerControlUnsupported):
+		return SpeakerControlFailure{SpeakerID: speakerID, Code: "unsupported_command", Message: fmt.Sprintf("speaker %q does not support command", speakerID)}
+	case errors.Is(err, ErrSpeakerControlOffline):
+		return SpeakerControlFailure{SpeakerID: speakerID, Code: "speaker_offline", Message: fmt.Sprintf("speaker %q is offline", speakerID)}
+	default:
+		return SpeakerControlFailure{SpeakerID: speakerID, Code: "speaker_command_failed", Message: err.Error()}
+	}
 }
 
 func (api *controlAPIServer) handlePlaybackControl(w http.ResponseWriter, r *http.Request, groupID string) {

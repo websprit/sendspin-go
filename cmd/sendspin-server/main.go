@@ -32,9 +32,11 @@ var (
 	configPath      = flag.String("config", "", "Path to server.yaml config file. Default search: $SENDSPIN_SERVER_CONFIG, ~/.config/sendspin/server.yaml, /etc/sendspin/server.yaml.")
 	controlToken    = flag.String("control-token", "", "Bearer token required by /api/v1 (empty allows trusted-LAN access)")
 	multiroomState  = flag.String("multiroom-state", "", "Path to persistent multiroom JSON state (empty is memory-only)")
+	libraryRoots    = sendspin.NewLibraryRootsFlag(nil)
 )
 
 func main() {
+	flag.Var(&libraryRoots, "library-root", "NAS/local music library root. Repeat for multiple roots; server.yaml key: library_roots.")
 	flag.Parse()
 
 	// Overlay YAML file and SENDSPIN_SERVER_* env vars onto flag vars for
@@ -118,6 +120,7 @@ func main() {
 		},
 		ControlToken:   *controlToken,
 		MultiroomStore: multiroomStore(*multiroomState),
+		LibraryRoots:   libraryRoots.Values(),
 	})
 	if err != nil {
 		log.Fatalf("Failed to create server: %v", err)

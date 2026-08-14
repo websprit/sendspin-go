@@ -6,8 +6,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"sync"
+
+	"github.com/Sendspin/sendspin-go/pkg/protocol"
 )
 
 var ErrSourceFactoryUnavailable = errors.New("source factory unavailable")
@@ -48,6 +51,23 @@ func (m *serverMultiroomCoordinator) Snapshot(ctx context.Context) (MultiroomSna
 
 func (m *serverMultiroomCoordinator) Subscribe(ctx context.Context, afterRevision uint64) (<-chan MultiroomEvent, error) {
 	return m.state.Subscribe(ctx, afterRevision)
+}
+
+func (m *serverMultiroomCoordinator) SendSpeakerCommand(ctx context.Context, speakerID string, command protocol.PlayerCommand) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	speakerID = strings.TrimSpace(speakerID)
+	m.server.clientsMu.RLock()
+	client := m.server.clients[speakerID]
+	m.server.clientsMu.RUnlock()
+	if client == nil || !client.HasRole("player") {
+		return ErrSpeakerControlOffline
+	}
+	if !clientSupportsPlayerCommand(client, command.Command) {
+		return ErrSpeakerControlUnsupported
+	}
+	return client.Send("server/command", protocol.ServerCommandMessage{Player: &command})
 }
 
 func (m *serverMultiroomCoordinator) Apply(ctx context.Context, cmd MultiroomCommand) (MultiroomResult, error) {
@@ -94,8 +114,16 @@ func (m *serverMultiroomCoordinator) Apply(ctx context.Context, cmd MultiroomCom
 
 	var prepared AudioSource
 	var preparedGroupID string
+	var preloadSwapGroupID string
+	var preloadSwapSpec SourceSpec
+	var preloadSwapRuntime *groupRuntime
+	reservedPreload := false
 	closePrepared := true
 	defer func() {
+		if reservedPreload && preloadSwapRuntime != nil && prepared != nil {
+			_ = preloadSwapRuntime.setPreloadedSource(preloadSwapSpec, prepared)
+			prepared = nil
+		}
 		if closePrepared && prepared != nil {
 			_ = prepared.Close()
 		}
@@ -118,6 +146,11 @@ func (m *serverMultiroomCoordinator) Apply(ctx context.Context, cmd MultiroomCom
 			}
 		}
 		if !needsSource {
+			continue
+		}
+		if id == strings.TrimSpace(cmd.GroupID) && cmd.Control == PlaybackControlTrackEnded && runtime != nil && spec.PlaybackState == "playing" && runtime.canSwapToPreloaded(spec.Source) {
+			preloadSwapGroupID = id
+			preloadSwapSpec = spec.Source
 			continue
 		}
 		if preparedGroupID != "" {
@@ -153,12 +186,39 @@ func (m *serverMultiroomCoordinator) Apply(ctx context.Context, cmd MultiroomCom
 	}
 	m.server.topologyMu.Lock()
 	defer m.server.topologyMu.Unlock()
+	if preloadSwapGroupID != "" {
+		m.server.runtimesMu.RLock()
+		preloadSwapRuntime = m.server.runtimes[preloadSwapGroupID]
+		m.server.runtimesMu.RUnlock()
+		if preloadSwapRuntime != nil {
+			prepared = preloadSwapRuntime.takePreloadedSource(preloadSwapSpec)
+		}
+		if prepared == nil {
+			if m.sourceFactory == nil {
+				return MultiroomResult{}, ErrSourceFactoryUnavailable
+			}
+			prepared, err = m.sourceFactory(ctx, preloadSwapSpec)
+			if err != nil {
+				return MultiroomResult{}, fmt.Errorf("open group source: %w", err)
+			}
+		} else {
+			reservedPreload = true
+		}
+		preparedGroupID = preloadSwapGroupID
+	}
 	if err := m.validateReconcile(candidate.Snapshot, preparedGroupID, prepared); err != nil {
 		return MultiroomResult{}, err
 	}
 	if m.store != nil {
 		if err := m.store.Save(ctx, candidate.Snapshot); err != nil {
 			return MultiroomResult{}, fmt.Errorf("persist multiroom state: %w", err)
+		}
+	}
+	if reservedPreload {
+		reservedPreload = false
+		if preloadSwapRuntime != nil && preloadSwapRuntime.swapToPreparedSource(preloadSwapSpec, prepared) {
+			prepared = nil
+			preparedGroupID = ""
 		}
 	}
 	// Once durable state has been replaced, finish the in-memory commit even if
@@ -170,7 +230,20 @@ func (m *serverMultiroomCoordinator) Apply(ctx context.Context, cmd MultiroomCom
 	if err != nil {
 		return MultiroomResult{}, err
 	}
+	m.syncPreloads(context.WithoutCancel(ctx), candidate.Snapshot)
 	return result, nil
+}
+
+func clientSupportsPlayerCommand(client *ServerClient, command string) bool {
+	if client.capabilities == nil {
+		return false
+	}
+	for _, supported := range client.capabilities.SupportedCommands {
+		if supported == command {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *serverMultiroomCoordinator) validateReconcile(snapshot MultiroomSnapshot, preparedGroupID string, prepared AudioSource) error {
@@ -195,6 +268,57 @@ func (m *serverMultiroomCoordinator) preview(ctx context.Context, cmd MultiroomC
 	}
 	cmd.IdempotencyKey = ""
 	return preview.Apply(ctx, cmd)
+}
+
+func (m *serverMultiroomCoordinator) syncPreloads(ctx context.Context, snapshot MultiroomSnapshot) {
+	if m.sourceFactory == nil {
+		return
+	}
+	for id, spec := range snapshot.Groups {
+		m.server.runtimesMu.RLock()
+		runtime := m.server.runtimes[id]
+		m.server.runtimesMu.RUnlock()
+		if runtime == nil {
+			continue
+		}
+		preloadSpec, ok := nextPreloadSourceSpec(spec.Playlist, spec.PlaybackState)
+		if !ok {
+			runtime.clearPreloadedSource()
+			continue
+		}
+		if runtime.hasPreloadedSource(preloadSpec) {
+			continue
+		}
+		source, err := m.sourceFactory(ctx, preloadSpec)
+		if err != nil {
+			log.Printf("Group %s failed to preload playlist source %q: %v", id, preloadSpec.URI, err)
+			runtime.clearPreloadedSource()
+			continue
+		}
+		if err := runtime.setPreloadedSource(preloadSpec, source); err != nil {
+			log.Printf("Group %s failed to store preloaded source %q: %v", id, preloadSpec.URI, err)
+		}
+	}
+}
+
+func nextPreloadSourceSpec(playlist *PlaylistSpec, playbackState string) (SourceSpec, bool) {
+	if playbackState != "playing" || playlist == nil || len(playlist.Tracks) == 0 || playlist.CurrentIndex < 0 || playlist.CurrentIndex >= len(playlist.Tracks) {
+		return SourceSpec{}, false
+	}
+	next := clonePlaylist(playlist)
+	switch next.Repeat {
+	case "one":
+	case "all":
+		next.CurrentIndex = nextPlaylistIndex(next)
+	default:
+		if playlistFinished(next) {
+			return SourceSpec{}, false
+		}
+		next.CurrentIndex = nextPlaylistIndex(next)
+	}
+	source := next.Tracks[next.CurrentIndex]
+	source.SinglePass = true
+	return source, true
 }
 
 func (m *serverMultiroomCoordinator) reconcile(snapshot MultiroomSnapshot, preparedGroupID string, prepared AudioSource) bool {

@@ -14,13 +14,15 @@ import (
 type groupRuntime struct {
 	mu sync.Mutex
 
-	name        string
-	sourceSpec  SourceSpec
-	source      AudioSource
-	group       *Group
-	readErrors  int
-	eofReported bool
-	closed      bool
+	name          string
+	sourceSpec    SourceSpec
+	source        AudioSource
+	preloadSpec   SourceSpec
+	preloadSource AudioSource
+	group         *Group
+	readErrors    int
+	eofReported   bool
+	closed        bool
 }
 
 func newGroupRuntime(id, name string, sourceSpec SourceSpec, source AudioSource, clockMicros func() int64, controllerConfig *ControllerConfig) *groupRuntime {
@@ -31,7 +33,7 @@ func newGroupRuntime(id, name string, sourceSpec SourceSpec, source AudioSource,
 		group:      NewGroup(id),
 	}
 	r.group.RegisterRole(NewMetadataRole(MetadataConfig{
-		GetMetadata: source.Metadata,
+		GetMetadata: r.metadata,
 		ClockMicros: clockMicros,
 	}))
 	r.group.RegisterRole(NewPlayerRole(PlayerRoleConfig{
@@ -58,7 +60,8 @@ func (r *groupRuntime) streamAt(currentTime int64, debug bool) bool {
 		return false
 	}
 
-	playbackTime := currentTime + BufferAheadMs*1000
+	playAheadMs := computePlayAheadMs(r.group.Clients(), r.source.SampleRate(), r.source.Channels())
+	playbackTime := currentTime + int64(playAheadMs)*1000
 	chunkSamples := (r.source.SampleRate() * ChunkDurationMs) / 1000
 	totalSamples := chunkSamples * r.source.Channels()
 	samples := make([]int32, totalSamples)
@@ -114,6 +117,68 @@ func (r *groupRuntime) streamAt(currentTime int64, debug bool) bool {
 		r.sendSamples(c, currentTime, playbackTime, samples[:n], debug)
 	}
 	return false
+}
+
+func (r *groupRuntime) metadata() (string, string, string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.source == nil {
+		return "", "", ""
+	}
+	return r.source.Metadata()
+}
+
+func computePlayAheadMs(clients []*ServerClient, sampleRate, channels int) int {
+	if len(clients) == 0 {
+		return BufferAheadMs
+	}
+	minLead := MaxDynamicPlayAheadMs
+	onlinePlayers := 0
+	for _, c := range clients {
+		if c == nil || !c.HasRole("player") {
+			continue
+		}
+		c.mu.RLock()
+		codec := c.codec
+		capacity := 0
+		if c.capabilities != nil {
+			capacity = c.capabilities.BufferCapacity
+		}
+		c.mu.RUnlock()
+		if codec == "" || capacity <= 0 {
+			continue
+		}
+		byteRate := worstCaseCodecByteRate(codec, sampleRate, channels)
+		if byteRate <= 0 {
+			continue
+		}
+		lead := (capacity * 1000) / byteRate
+		if lead > MaxDynamicPlayAheadMs {
+			lead = MaxDynamicPlayAheadMs
+		}
+		if lead < ChunkDurationMs {
+			lead = ChunkDurationMs
+		}
+		if lead < minLead {
+			minLead = lead
+		}
+		onlinePlayers++
+	}
+	if onlinePlayers == 0 {
+		return BufferAheadMs
+	}
+	return minLead
+}
+
+func worstCaseCodecByteRate(codec string, sampleRate, channels int) int {
+	switch codec {
+	case "opus":
+		return 64 * 1024
+	case "pcm", "flac":
+		return sampleRate * channels * (DefaultBitDepth / 8)
+	default:
+		return sampleRate * channels * (DefaultBitDepth / 8)
+	}
 }
 
 func (r *groupRuntime) sendSamples(c *ServerClient, currentTime, playbackTime int64, samples []int32, debug bool) {
@@ -188,6 +253,113 @@ func (r *groupRuntime) notifyStreamEnd() {
 	}
 }
 
+func (r *groupRuntime) setPreloadedSource(spec SourceSpec, source AudioSource) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		if source != nil {
+			return source.Close()
+		}
+		return nil
+	}
+	if r.preloadSource != nil {
+		if r.preloadSpec == spec {
+			if source != nil {
+				_ = source.Close()
+			}
+			return nil
+		}
+		_ = r.preloadSource.Close()
+	}
+	r.preloadSpec = spec
+	r.preloadSource = source
+	return nil
+}
+
+func (r *groupRuntime) clearPreloadedSource() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.preloadSource != nil {
+		_ = r.preloadSource.Close()
+	}
+	r.preloadSpec = SourceSpec{}
+	r.preloadSource = nil
+}
+
+func (r *groupRuntime) hasPreloadedSource(spec SourceSpec) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return !r.closed && r.preloadSource != nil && r.preloadSpec == spec
+}
+
+func (r *groupRuntime) canSwapToPreloaded(spec SourceSpec) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.canSwapToPreloadedLocked(spec)
+}
+
+func (r *groupRuntime) canSwapToPreloadedLocked(spec SourceSpec) bool {
+	return !r.closed &&
+		r.preloadSource != nil &&
+		r.preloadSpec == spec &&
+		r.source.SampleRate() == r.preloadSource.SampleRate() &&
+		r.source.Channels() == r.preloadSource.Channels()
+}
+
+func (r *groupRuntime) takePreloadedSource(spec SourceSpec) AudioSource {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.canSwapToPreloadedLocked(spec) {
+		return nil
+	}
+	source := r.preloadSource
+	r.preloadSpec = SourceSpec{}
+	r.preloadSource = nil
+	return source
+}
+
+func (r *groupRuntime) swapToPreparedSource(spec SourceSpec, source AudioSource) bool {
+	r.mu.Lock()
+	if r.closed || source == nil || r.source.SampleRate() != source.SampleRate() || r.source.Channels() != source.Channels() {
+		r.mu.Unlock()
+		return false
+	}
+	old := r.source
+	r.source = source
+	r.sourceSpec = spec
+	r.readErrors = 0
+	r.eofReported = false
+	_ = old.Close()
+	r.mu.Unlock()
+
+	if metadata, ok := r.group.GetRole("metadata").(*MetadataGroupRole); ok {
+		metadata.BroadcastMetadata()
+	}
+	return true
+}
+
+func (r *groupRuntime) swapToPreloaded(spec SourceSpec) bool {
+	r.mu.Lock()
+	if !r.canSwapToPreloadedLocked(spec) {
+		r.mu.Unlock()
+		return false
+	}
+	old := r.source
+	r.source = r.preloadSource
+	r.sourceSpec = spec
+	r.preloadSpec = SourceSpec{}
+	r.preloadSource = nil
+	r.readErrors = 0
+	r.eofReported = false
+	_ = old.Close()
+	r.mu.Unlock()
+
+	if metadata, ok := r.group.GetRole("metadata").(*MetadataGroupRole); ok {
+		metadata.BroadcastMetadata()
+	}
+	return true
+}
+
 func (r *groupRuntime) Close() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -196,7 +368,15 @@ func (r *groupRuntime) Close() error {
 	}
 	r.closed = true
 	r.group.Close()
-	return r.source.Close()
+	sourceErr := r.source.Close()
+	if r.preloadSource != nil {
+		if err := r.preloadSource.Close(); sourceErr == nil {
+			sourceErr = err
+		}
+	}
+	r.preloadSpec = SourceSpec{}
+	r.preloadSource = nil
+	return sourceErr
 }
 
 func (r *groupRuntime) positionMS() (int64, bool) {

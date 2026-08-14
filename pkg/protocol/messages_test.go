@@ -167,6 +167,43 @@ func TestClientStateMarshaling(t *testing.T) {
 	}
 }
 
+func TestPlayerCommandMarshaling(t *testing.T) {
+	msg := Message{
+		Type: "server/command",
+		Payload: ServerCommandMessage{
+			Player: &PlayerCommand{
+				Command:       "set_static_delay",
+				StaticDelayMS: 250,
+			},
+		},
+	}
+
+	data, err := json.Marshal(msg)
+	if err != nil {
+		t.Fatalf("marshal static delay command: %v", err)
+	}
+	if !strings.Contains(string(data), `"static_delay_ms":250`) {
+		t.Fatalf("static delay command JSON = %s, want static_delay_ms", data)
+	}
+
+	msg = Message{
+		Type: "server/command",
+		Payload: ServerCommandMessage{
+			Player: &PlayerCommand{
+				Command: "mute",
+				Mute:    false,
+			},
+		},
+	}
+	data, err = json.Marshal(msg)
+	if err != nil {
+		t.Fatalf("marshal mute command: %v", err)
+	}
+	if !strings.Contains(string(data), `"mute":false`) {
+		t.Fatalf("mute command JSON = %s, want explicit false", data)
+	}
+}
+
 func TestServerHelloMarshaling(t *testing.T) {
 	hello := ServerHello{
 		ServerID:         "server-123",

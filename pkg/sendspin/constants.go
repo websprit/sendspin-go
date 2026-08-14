@@ -22,5 +22,10 @@ const (
 	ChunkDurationMs = 20
 
 	// BufferAheadMs is how far ahead of playback the server sends audio.
+	// Used as the dynamic play-ahead default when client capacity does not
+	// require a smaller/larger group lead.
 	BufferAheadMs = 500
+
+	// MaxDynamicPlayAheadMs caps group lead for large client buffers.
+	MaxDynamicPlayAheadMs = 1000
 )

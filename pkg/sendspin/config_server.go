@@ -5,6 +5,7 @@ package sendspin
 import (
 	"os"
 	"strconv"
+	"strings"
 )
 
 // ServerEnvPrefix is the namespace for environment overrides of server
@@ -16,17 +17,18 @@ const ServerEnvPrefix = "SENDSPIN_SERVER_"
 // that could reasonably be meaningful (bool) are pointers so absence in
 // the YAML can be distinguished from an explicit false.
 type ServerConfigFile struct {
-	Name            string `yaml:"name,omitempty"`
-	Port            *int   `yaml:"port,omitempty"`
-	LogFile         string `yaml:"log_file,omitempty"`
-	Debug           *bool  `yaml:"debug,omitempty"`
-	NoMDNS          *bool  `yaml:"no_mdns,omitempty"`
-	NoTUI           *bool  `yaml:"no_tui,omitempty"`
-	Audio           string `yaml:"audio,omitempty"`
-	DiscoverClients *bool  `yaml:"discover_clients,omitempty"`
-	Daemon          *bool  `yaml:"daemon,omitempty"`
-	ControlToken    string `yaml:"control_token,omitempty"`
-	MultiroomState  string `yaml:"multiroom_state,omitempty"`
+	Name            string   `yaml:"name,omitempty"`
+	Port            *int     `yaml:"port,omitempty"`
+	LogFile         string   `yaml:"log_file,omitempty"`
+	Debug           *bool    `yaml:"debug,omitempty"`
+	NoMDNS          *bool    `yaml:"no_mdns,omitempty"`
+	NoTUI           *bool    `yaml:"no_tui,omitempty"`
+	Audio           string   `yaml:"audio,omitempty"`
+	DiscoverClients *bool    `yaml:"discover_clients,omitempty"`
+	Daemon          *bool    `yaml:"daemon,omitempty"`
+	ControlToken    string   `yaml:"control_token,omitempty"`
+	MultiroomState  string   `yaml:"multiroom_state,omitempty"`
+	LibraryRoots    []string `yaml:"library_roots,omitempty"`
 }
 
 // LoadServerConfig searches for a server.yaml and returns its parsed contents
@@ -112,6 +114,9 @@ func (c *ServerConfigFile) AsStringMap() map[string]string {
 	}
 	if c.MultiroomState != "" {
 		m["multiroom-state"] = c.MultiroomState
+	}
+	if len(c.LibraryRoots) != 0 {
+		m["library_root"] = strings.Join(c.LibraryRoots, string(os.PathListSeparator))
 	}
 	return m
 }

@@ -36,6 +36,8 @@ type ServerConfig struct {
 	ControlToken string
 	// MultiroomStore persists desired groups and offline speaker assignments.
 	MultiroomStore MultiroomStore
+	// LibraryRoots are NAS/local roots exposed through /api/v1/library/tracks.
+	LibraryRoots []string
 
 	// EnableMDNS enables mDNS service advertisement (default: true)
 	EnableMDNS bool
@@ -188,6 +190,9 @@ func NewServer(config ServerConfig) (*Server, error) {
 	s.defaultRuntime = s.runtimes[state.defaultGroupID]
 	s.defaultGroup = s.defaultRuntime.group
 	s.multiroom = &serverMultiroomCoordinator{server: s, state: state, sourceFactory: config.SourceFactory, store: config.MultiroomStore}
+	if snapshot, err := s.multiroom.state.Snapshot(context.Background()); err == nil {
+		s.multiroom.syncPreloads(context.Background(), snapshot)
+	}
 
 	return s, nil
 }
@@ -249,7 +254,8 @@ func (s *Server) Start() error {
 	}
 
 	s.mux.HandleFunc("/sendspin", s.handleWebSocket)
-	registerControlAPI(s.mux, s.multiroom, s.config.ControlToken)
+	registerControlAPI(s.mux, s.multiroom, s.config.ControlToken, NewLibrary(s.config.LibraryRoots))
+	s.mux.Handle("/", NewServerUIHandler())
 
 	s.wg.Add(1)
 	go func() {

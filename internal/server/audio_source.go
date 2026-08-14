@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Sendspin/sendspin-go/internal/metadata"
 	"github.com/hajimehoshi/go-mp3"
 	"github.com/mewkiz/flac"
 )
@@ -130,19 +131,19 @@ func newMP3Source(filePath string, loop bool) (*MP3Source, error) {
 		return nil, fmt.Errorf("failed to decode MP3: %w", err)
 	}
 
-	filename := filepath.Base(filePath)
-	title := strings.TrimSuffix(filename, filepath.Ext(filename))
+	tags, _ := metadata.Read(filePath)
+	tags = metadata.ApplyFallback(tags, filePath)
 
-	log.Printf("Loaded MP3: %s (sample rate: %d Hz)", title, decoder.SampleRate())
+	log.Printf("Loaded MP3: %s (sample rate: %d Hz)", tags.Title, decoder.SampleRate())
 
 	return &MP3Source{
 		file:       f,
 		decoder:    decoder,
 		sampleRate: decoder.SampleRate(),
 		channels:   2, // MP3 decoder outputs stereo
-		title:      title,
-		artist:     "Unknown Artist",
-		album:      "Unknown Album",
+		title:      tags.Title,
+		artist:     metadataOrUnknown(tags.Artist, "Unknown Artist"),
+		album:      metadataOrUnknown(tags.Album, "Unknown Album"),
 		loop:       loop,
 		durationMS: decoder.Length() * 1000 / int64(decoder.SampleRate()*2*2),
 	}, nil
@@ -257,11 +258,14 @@ func newFLACSource(filePath string, loop bool) (*FLACSource, error) {
 	channels := int(info.NChannels)
 	bitDepth := int(info.BitsPerSample)
 
-	filename := filepath.Base(filePath)
-	title := strings.TrimSuffix(filename, filepath.Ext(filename))
+	tags, _ := metadata.Read(filePath)
+	tags = metadata.ApplyFallback(tags, filePath)
+	if tags.DurationMS == 0 {
+		tags.DurationMS = int64(info.NSamples) * 1000 / int64(sampleRate)
+	}
 
 	log.Printf("Loaded FLAC: %s (sample rate: %d Hz, channels: %d, bit depth: %d)",
-		title, sampleRate, channels, bitDepth)
+		tags.Title, sampleRate, channels, bitDepth)
 
 	return &FLACSource{
 		file:       f,
@@ -269,12 +273,19 @@ func newFLACSource(filePath string, loop bool) (*FLACSource, error) {
 		sampleRate: sampleRate,
 		channels:   channels,
 		bitDepth:   bitDepth,
-		title:      title,
-		artist:     "Unknown Artist",
-		album:      "Unknown Album",
+		title:      tags.Title,
+		artist:     metadataOrUnknown(tags.Artist, "Unknown Artist"),
+		album:      metadataOrUnknown(tags.Album, "Unknown Album"),
 		loop:       loop,
-		durationMS: int64(info.NSamples) * 1000 / int64(sampleRate),
+		durationMS: tags.DurationMS,
 	}, nil
+}
+
+func metadataOrUnknown(value, fallback string) string {
+	if strings.TrimSpace(value) == "" {
+		return fallback
+	}
+	return value
 }
 
 func (s *FLACSource) Read(samples []int32) (int, error) {

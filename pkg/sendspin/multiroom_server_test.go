@@ -6,7 +6,10 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/Sendspin/sendspin-go/pkg/protocol"
 )
 
 type seekableRuntimeTestSource struct {
@@ -445,8 +448,14 @@ func TestServerMultiroomPlaylistNextReplacesSourceForAllMembers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("next: %v", err)
 	}
-	if got := opened[len(opened)-1]; got.URI != "two.mp3" || !got.SinglePass {
-		t.Fatalf("next source spec = %+v", got)
+	openedTwo := 0
+	for _, spec := range opened {
+		if spec.URI == "two.mp3" && spec.SinglePass {
+			openedTwo++
+		}
+	}
+	if openedTwo < 2 {
+		t.Fatalf("next did not reopen two.mp3 for explicit hard restart, opened = %+v", opened)
 	}
 	if client.GroupID() != "music" {
 		t.Fatalf("client group = %q, want music", client.GroupID())
@@ -459,6 +468,185 @@ func TestServerMultiroomPlaylistNextReplacesSourceForAllMembers(t *testing.T) {
 	}
 	if created.Snapshot.Groups["music"].Playlist.CurrentIndex != 0 {
 		t.Fatalf("created playlist changed unexpectedly: %+v", created.Snapshot.Groups["music"])
+	}
+}
+
+func TestServerMultiroomTrackEndedConsumesCompatiblePreloadWithoutRestartingStream(t *testing.T) {
+	defaultSource := &runtimeTestSource{rate: 48000, channels: 2}
+	opened := make(map[string][]*runtimeTestSource)
+	server, err := NewServer(ServerConfig{
+		Source: defaultSource,
+		SourceFactory: func(_ context.Context, spec SourceSpec) (AudioSource, error) {
+			source := &runtimeTestSource{rate: 48000, channels: 2}
+			opened[spec.URI] = append(opened[spec.URI], source)
+			return source, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer func() {
+		for _, runtime := range server.runtimes {
+			_ = runtime.Close()
+		}
+	}()
+
+	_, err = server.Multiroom().Apply(context.Background(), MultiroomCommand{
+		Type: MultiroomCommandCreateGroup,
+		Group: MultiroomGroupSpec{ID: "music", Playlist: &PlaylistSpec{
+			Tracks: []SourceSpec{{URI: "one.mp3"}, {URI: "two.mp3"}}, Repeat: "all",
+		}},
+	})
+	if err != nil {
+		t.Fatalf("create playlist: %v", err)
+	}
+	if len(opened["one.mp3"]) != 1 || len(opened["two.mp3"]) != 1 {
+		t.Fatalf("opened sources after create = %+v, want one current and one preload", opened)
+	}
+	current := opened["one.mp3"][0]
+	preloaded := opened["two.mp3"][0]
+
+	client := newRuntimeTestMetadataClient("speaker-a")
+	server.clients[client.ID()] = client
+	runtime := server.multiroom.connectClient(client)
+	client.setGroupID(runtime.group.ID())
+	runtime.group.addClient(client)
+	waitForRuntimeCodec(t, client)
+	_, err = server.Multiroom().Apply(context.Background(), MultiroomCommand{
+		Type: MultiroomCommandReplaceMembers, GroupID: "music", Members: []string{client.ID()},
+	})
+	if err != nil {
+		t.Fatalf("assign member: %v", err)
+	}
+	waitForRuntimeCodec(t, client)
+
+	_, err = server.Multiroom().Apply(context.Background(), MultiroomCommand{
+		Type: MultiroomCommandControlPlayback, GroupID: "music", Control: PlaybackControlTrackEnded,
+	})
+	if err != nil {
+		t.Fatalf("track ended: %v", err)
+	}
+	if !current.isClosed() {
+		t.Fatal("previous current source was not closed after consuming preload")
+	}
+	if preloaded.isClosed() {
+		t.Fatal("preloaded source was closed instead of becoming active")
+	}
+	if len(opened["two.mp3"]) != 1 {
+		t.Fatalf("track ended opened two.mp3 %d times, want only the existing preload", len(opened["two.mp3"]))
+	}
+	for len(client.sendChan) > 0 {
+		raw := <-client.sendChan
+		msg, ok := raw.(protocol.Message)
+		if !ok {
+			continue
+		}
+		switch msg.Type {
+		case "stream/start", "stream/end", "stream/clear":
+			t.Fatalf("compatible track-ended preload swap sent %s", msg.Type)
+		}
+	}
+}
+
+func TestServerMultiroomTrackEndedRestoresReservedPreloadWhenPersistenceFails(t *testing.T) {
+	defaultSource := &runtimeTestSource{rate: 48000, channels: 2}
+	opened := make(map[string][]*runtimeTestSource)
+	server, err := NewServer(ServerConfig{
+		Source: defaultSource,
+		SourceFactory: func(_ context.Context, spec SourceSpec) (AudioSource, error) {
+			source := &runtimeTestSource{rate: 48000, channels: 2}
+			opened[spec.URI] = append(opened[spec.URI], source)
+			return source, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer func() {
+		for _, runtime := range server.runtimes {
+			_ = runtime.Close()
+		}
+	}()
+
+	_, err = server.Multiroom().Apply(context.Background(), MultiroomCommand{
+		Type: MultiroomCommandCreateGroup,
+		Group: MultiroomGroupSpec{ID: "music", Playlist: &PlaylistSpec{
+			Tracks: []SourceSpec{{URI: "one.mp3"}, {URI: "two.mp3"}}, Repeat: "all",
+		}},
+	})
+	if err != nil {
+		t.Fatalf("create playlist: %v", err)
+	}
+	current := opened["one.mp3"][0]
+	preloaded := opened["two.mp3"][0]
+	server.multiroom.store = failingMultiroomStore{}
+
+	_, err = server.Multiroom().Apply(context.Background(), MultiroomCommand{
+		Type: MultiroomCommandControlPlayback, GroupID: "music", Control: PlaybackControlTrackEnded,
+	})
+	if err == nil || !strings.Contains(err.Error(), "persist multiroom state") {
+		t.Fatalf("track ended error = %v, want persistence failure", err)
+	}
+	if current.isClosed() {
+		t.Fatal("active source changed despite persistence failure")
+	}
+	if preloaded.isClosed() || !server.runtimes["music"].hasPreloadedSource(SourceSpec{URI: "two.mp3", SinglePass: true}) {
+		t.Fatal("reserved preload was not restored after persistence failure")
+	}
+	snapshot, snapshotErr := server.Multiroom().Snapshot(context.Background())
+	if snapshotErr != nil {
+		t.Fatalf("snapshot: %v", snapshotErr)
+	}
+	if got := snapshot.Groups["music"].Playlist.CurrentIndex; got != 0 {
+		t.Fatalf("playlist index = %d, want 0 after failed persistence", got)
+	}
+}
+
+func TestNextPreloadSourceSpecHonorsRepeatBoundaries(t *testing.T) {
+	tracks := []SourceSpec{{URI: "one.mp3"}, {URI: "two.mp3"}}
+	tests := []struct {
+		name     string
+		playlist *PlaylistSpec
+		wantURI  string
+		wantOK   bool
+	}{
+		{
+			name:     "repeat off middle preloads next",
+			playlist: &PlaylistSpec{Tracks: tracks, CurrentIndex: 0, Repeat: "off"},
+			wantURI:  "two.mp3",
+			wantOK:   true,
+		},
+		{
+			name:     "repeat off final track has no preload",
+			playlist: &PlaylistSpec{Tracks: tracks, CurrentIndex: 1, Repeat: "off"},
+			wantOK:   false,
+		},
+		{
+			name:     "repeat all wraps to first",
+			playlist: &PlaylistSpec{Tracks: tracks, CurrentIndex: 1, Repeat: "all"},
+			wantURI:  "one.mp3",
+			wantOK:   true,
+		},
+		{
+			name:     "repeat one preloads current",
+			playlist: &PlaylistSpec{Tracks: tracks, CurrentIndex: 1, Repeat: "one"},
+			wantURI:  "two.mp3",
+			wantOK:   true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := nextPreloadSourceSpec(tt.playlist, "playing")
+			if ok != tt.wantOK {
+				t.Fatalf("ok = %v, want %v", ok, tt.wantOK)
+			}
+			if !ok {
+				return
+			}
+			if got.URI != tt.wantURI || !got.SinglePass {
+				t.Fatalf("preload source = %+v, want uri %q single-pass", got, tt.wantURI)
+			}
+		})
 	}
 }
 
