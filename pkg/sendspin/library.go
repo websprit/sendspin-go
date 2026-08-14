@@ -3,17 +3,23 @@
 package sendspin
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/Sendspin/sendspin-go/internal/metadata"
 )
 
 type Library struct {
-	roots []string
+	roots     []string
+	indexPath string
+	mu        sync.Mutex
+	loaded    bool
+	entries   map[string]libraryIndexEntry
 }
 
 type LibraryTrack struct {
@@ -30,7 +36,52 @@ type LibraryTrack struct {
 	Root         string `json:"root"`
 }
 
+type LibraryQuery struct {
+	Query  string
+	Artist string
+	Album  string
+	Offset int
+	Limit  int
+}
+
+type LibraryListResult struct {
+	Tracks  []LibraryTrack `json:"tracks"`
+	Total   int            `json:"total"`
+	Offset  int            `json:"offset"`
+	Limit   int            `json:"limit"`
+	Artists []string       `json:"artists"`
+	Albums  []string       `json:"albums"`
+
+	Indexed int `json:"-"`
+	Reused  int `json:"-"`
+	Removed int `json:"-"`
+}
+
+type LibraryRefreshStats struct {
+	Total   int `json:"total"`
+	Indexed int `json:"indexed"`
+	Reused  int `json:"reused"`
+	Removed int `json:"removed"`
+}
+
+type libraryIndexFile struct {
+	Version int                 `json:"version"`
+	Roots   []string            `json:"roots"`
+	Entries []libraryIndexEntry `json:"entries"`
+}
+
+type libraryIndexEntry struct {
+	Key     string       `json:"key"`
+	Size    int64        `json:"size"`
+	MTimeNS int64        `json:"mtime_ns"`
+	Track   LibraryTrack `json:"track"`
+}
+
 func NewLibrary(roots []string) *Library {
+	return NewLibraryWithIndex(roots, "")
+}
+
+func NewLibraryWithIndex(roots []string, indexPath string) *Library {
 	cleaned := make([]string, 0, len(roots))
 	seen := make(map[string]struct{}, len(roots))
 	for _, root := range roots {
@@ -49,54 +100,318 @@ func NewLibrary(roots []string) *Library {
 		seen[abs] = struct{}{}
 		cleaned = append(cleaned, abs)
 	}
-	return &Library{roots: cleaned}
+	return &Library{
+		roots:     cleaned,
+		indexPath: strings.TrimSpace(indexPath),
+		entries:   make(map[string]libraryIndexEntry),
+	}
 }
 
 func (l *Library) Tracks(query string) ([]LibraryTrack, error) {
 	if l == nil {
 		return []LibraryTrack{}, nil
 	}
-	query = strings.ToLower(strings.TrimSpace(query))
-	tracks := make([]LibraryTrack, 0)
+	_, err := l.refresh(false)
+	if err != nil {
+		return nil, err
+	}
+	l.mu.Lock()
+	tracks := make([]LibraryTrack, 0, len(l.entries))
+	for _, entry := range l.entries {
+		tracks = append(tracks, entry.Track)
+	}
+	l.mu.Unlock()
+	sortLibraryTracks(tracks)
+
+	queryText := strings.ToLower(strings.TrimSpace(query))
+	if queryText == "" {
+		return tracks, nil
+	}
+	filtered := make([]LibraryTrack, 0, len(tracks))
+	for _, track := range tracks {
+		if track.matches(queryText) {
+			filtered = append(filtered, track)
+		}
+	}
+	return filtered, nil
+}
+
+const (
+	defaultLibraryLimit = 100
+	maxLibraryLimit     = 500
+)
+
+func (q LibraryQuery) normalized() (LibraryQuery, error) {
+	q.Query = strings.TrimSpace(q.Query)
+	q.Artist = strings.TrimSpace(q.Artist)
+	q.Album = strings.TrimSpace(q.Album)
+	if q.Offset < 0 {
+		return q, fmt.Errorf("offset must be >= 0")
+	}
+	if q.Limit < 0 {
+		return q, fmt.Errorf("limit must be >= 0")
+	}
+	if q.Limit == 0 {
+		q.Limit = defaultLibraryLimit
+	}
+	if q.Limit > maxLibraryLimit {
+		q.Limit = maxLibraryLimit
+	}
+	return q, nil
+}
+
+func (l *Library) ListTracks(query LibraryQuery) (LibraryListResult, error) {
+	query, err := query.normalized()
+	if err != nil {
+		return LibraryListResult{}, err
+	}
+	if l == nil {
+		return LibraryListResult{
+			Tracks:  []LibraryTrack{},
+			Offset:  query.Offset,
+			Limit:   query.Limit,
+			Artists: []string{},
+			Albums:  []string{},
+		}, nil
+	}
+	stats, err := l.refresh(false)
+	if err != nil {
+		return LibraryListResult{}, err
+	}
+	l.mu.Lock()
+	tracks := make([]LibraryTrack, 0, len(l.entries))
+	for _, entry := range l.entries {
+		tracks = append(tracks, entry.Track)
+	}
+	l.mu.Unlock()
+	sortLibraryTracks(tracks)
+
+	queryText := strings.ToLower(query.Query)
+	queryMatches := make([]LibraryTrack, 0, len(tracks))
+	for _, track := range tracks {
+		if queryText == "" || track.matches(queryText) {
+			queryMatches = append(queryMatches, track)
+		}
+	}
+	artists := uniqueSortedFacet(queryMatches, func(track LibraryTrack) string { return track.Artist })
+	albums := uniqueSortedFacet(queryMatches, func(track LibraryTrack) string { return track.Album })
+
+	filtered := make([]LibraryTrack, 0, len(queryMatches))
+	for _, track := range queryMatches {
+		if query.Artist != "" && !strings.EqualFold(track.Artist, query.Artist) {
+			continue
+		}
+		if query.Album != "" && !strings.EqualFold(track.Album, query.Album) {
+			continue
+		}
+		filtered = append(filtered, track)
+	}
+
+	total := len(filtered)
+	start := query.Offset
+	if start > total {
+		start = total
+	}
+	end := start + query.Limit
+	if end > total {
+		end = total
+	}
+	page := append([]LibraryTrack(nil), filtered[start:end]...)
+	return LibraryListResult{
+		Tracks:  page,
+		Total:   total,
+		Offset:  query.Offset,
+		Limit:   query.Limit,
+		Artists: artists,
+		Albums:  albums,
+		Indexed: stats.Indexed,
+		Reused:  stats.Reused,
+		Removed: stats.Removed,
+	}, nil
+}
+
+func (l *Library) Refresh() (LibraryRefreshStats, error) {
+	return l.refresh(true)
+}
+
+func (l *Library) refresh(forceScan bool) (LibraryRefreshStats, error) {
+	if l == nil {
+		return LibraryRefreshStats{}, nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.loaded {
+		l.loadIndexLocked()
+	}
+	if l.loaded && !forceScan && len(l.entries) != 0 {
+		unchanged, err := l.indexStillCurrentLocked()
+		if err != nil {
+			return LibraryRefreshStats{}, err
+		}
+		if unchanged {
+			return LibraryRefreshStats{Total: len(l.entries), Reused: len(l.entries)}, nil
+		}
+	}
+	return l.scanLocked()
+}
+
+func (l *Library) loadIndexLocked() {
+	l.loaded = true
+	if l.indexPath == "" {
+		return
+	}
+	data, err := os.ReadFile(l.indexPath)
+	if err != nil {
+		return
+	}
+	var file libraryIndexFile
+	if err := json.Unmarshal(data, &file); err != nil || file.Version != 1 {
+		l.entries = make(map[string]libraryIndexEntry)
+		return
+	}
+	if strings.Join(file.Roots, "\x00") != strings.Join(l.roots, "\x00") {
+		l.entries = make(map[string]libraryIndexEntry)
+		return
+	}
+	entries := make(map[string]libraryIndexEntry, len(file.Entries))
+	for _, entry := range file.Entries {
+		if entry.Key == "" || entry.Track.ID == "" || entry.Track.URI == "" {
+			continue
+		}
+		entries[entry.Key] = entry
+	}
+	l.entries = entries
+}
+
+func (l *Library) persistIndexLocked() error {
+	if l.indexPath == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(l.indexPath), 0o700); err != nil {
+		return err
+	}
+	entries := make([]libraryIndexEntry, 0, len(l.entries))
+	for _, entry := range l.entries {
+		entries = append(entries, entry)
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Key < entries[j].Key })
+	data, err := json.MarshalIndent(libraryIndexFile{Version: 1, Roots: l.roots, Entries: entries}, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(l.indexPath), filepath.Base(l.indexPath)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, l.indexPath); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
+func (l *Library) indexStillCurrentLocked() (bool, error) {
+	seen := make(map[string]struct{}, len(l.entries))
 	for _, root := range l.roots {
 		rootEval, err := filepath.EvalSymlinks(root)
 		if err != nil {
 			if os.IsNotExist(err) {
 				continue
 			}
-			return nil, fmt.Errorf("library root %s: %w", root, err)
+			return false, fmt.Errorf("library root %s: %w", root, err)
 		}
 		rootEval = filepath.Clean(rootEval)
 		err = filepath.WalkDir(rootEval, func(path string, entry os.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				return walkErr
 			}
-			if path != rootEval {
-				resolved, err := filepath.EvalSymlinks(path)
-				if err != nil {
-					return nil
+			if !l.pathAllowed(rootEval, path, entry) {
+				if entry.IsDir() {
+					return filepath.SkipDir
 				}
-				resolved = filepath.Clean(resolved)
-				inside, err := pathWithinRoot(rootEval, resolved)
-				if err != nil || !inside {
-					if entry.IsDir() {
-						return filepath.SkipDir
-					}
-					return nil
+				return nil
+			}
+			if entry.IsDir() || !isLibraryMediaPath(path) {
+				return nil
+			}
+			rel, ok := libraryRelativePath(rootEval, path)
+			if !ok {
+				return nil
+			}
+			info, err := entry.Info()
+			if err != nil {
+				return nil
+			}
+			key := libraryEntryKey(rootEval, rel)
+			seen[key] = struct{}{}
+			cached, exists := l.entries[key]
+			if !exists || cached.Size != info.Size() || cached.MTimeNS != info.ModTime().UnixNano() {
+				return errIndexChanged
+			}
+			return nil
+		})
+		if err == errIndexChanged {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+	}
+	return len(seen) == len(l.entries), nil
+}
+
+var errIndexChanged = fmt.Errorf("library index changed")
+
+func (l *Library) scanLocked() (LibraryRefreshStats, error) {
+	previous := l.entries
+	next := make(map[string]libraryIndexEntry)
+	stats := LibraryRefreshStats{}
+	for _, root := range l.roots {
+		rootEval, err := filepath.EvalSymlinks(root)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return LibraryRefreshStats{}, fmt.Errorf("library root %s: %w", root, err)
+		}
+		rootEval = filepath.Clean(rootEval)
+		err = filepath.WalkDir(rootEval, func(path string, entry os.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if !l.pathAllowed(rootEval, path, entry) {
+				if entry.IsDir() {
+					return filepath.SkipDir
 				}
-			}
-			if entry.IsDir() {
 				return nil
 			}
-			ext := strings.ToLower(filepath.Ext(path))
-			if ext != ".mp3" && ext != ".flac" {
+			if entry.IsDir() || !isLibraryMediaPath(path) {
 				return nil
 			}
-			rel, err := filepath.Rel(rootEval, path)
-			if err != nil || rel == "." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || rel == ".." {
+			rel, ok := libraryRelativePath(rootEval, path)
+			if !ok {
 				return nil
 			}
-			rel = filepath.ToSlash(rel)
+			info, err := entry.Info()
+			if err != nil {
+				return nil
+			}
+			key := libraryEntryKey(rootEval, rel)
+			if cached, exists := previous[key]; exists && cached.Size == info.Size() && cached.MTimeNS == info.ModTime().UnixNano() {
+				next[key] = cached
+				stats.Reused++
+				return nil
+			}
 			title := strings.TrimSuffix(filepath.Base(rel), filepath.Ext(rel))
 			tags, _ := metadata.Read(path)
 			tags = metadata.MergeArtwork(metadata.ApplyFallback(tags, path), path)
@@ -118,22 +433,39 @@ func (l *Library) Tracks(query string) ([]LibraryTrack, error) {
 			if tags.Artwork != nil {
 				track.ArtworkURL = "/api/v1/library/tracks/" + track.ID + "/artwork"
 			}
-			if query == "" || track.matches(query) {
-				tracks = append(tracks, track)
-			}
+			next[key] = libraryIndexEntry{Key: key, Size: info.Size(), MTimeNS: info.ModTime().UnixNano(), Track: track}
+			stats.Indexed++
 			return nil
 		})
 		if err != nil {
-			return nil, err
+			return LibraryRefreshStats{}, err
 		}
 	}
-	sort.Slice(tracks, func(i, j int) bool {
-		if tracks[i].Root != tracks[j].Root {
-			return tracks[i].Root < tracks[j].Root
+	for key := range previous {
+		if _, exists := next[key]; !exists {
+			stats.Removed++
 		}
-		return tracks[i].RelativePath < tracks[j].RelativePath
-	})
-	return tracks, nil
+	}
+	stats.Total = len(next)
+	l.entries = next
+	l.loaded = true
+	if err := l.persistIndexLocked(); err != nil {
+		return LibraryRefreshStats{}, err
+	}
+	return stats, nil
+}
+
+func (l *Library) pathAllowed(rootEval, path string, entry os.DirEntry) bool {
+	if path == rootEval {
+		return true
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return false
+	}
+	resolved = filepath.Clean(resolved)
+	inside, err := pathWithinRoot(rootEval, resolved)
+	return err == nil && inside
 }
 
 func (l *Library) Artwork(id string) ([]byte, string, bool, error) {
@@ -157,6 +489,52 @@ func (l *Library) Artwork(id string) ([]byte, string, bool, error) {
 		return data, contentType, true, nil
 	}
 	return nil, "", false, nil
+}
+
+func sortLibraryTracks(tracks []LibraryTrack) {
+	sort.SliceStable(tracks, func(i, j int) bool {
+		if tracks[i].Root != tracks[j].Root {
+			return tracks[i].Root < tracks[j].Root
+		}
+		return tracks[i].RelativePath < tracks[j].RelativePath
+	})
+}
+
+func uniqueSortedFacet(tracks []LibraryTrack, value func(LibraryTrack) string) []string {
+	seen := make(map[string]string)
+	for _, track := range tracks {
+		v := strings.TrimSpace(value(track))
+		if v == "" {
+			continue
+		}
+		key := strings.ToLower(v)
+		if _, exists := seen[key]; !exists {
+			seen[key] = v
+		}
+	}
+	values := make([]string, 0, len(seen))
+	for _, v := range seen {
+		values = append(values, v)
+	}
+	sort.Slice(values, func(i, j int) bool { return strings.ToLower(values[i]) < strings.ToLower(values[j]) })
+	return values
+}
+
+func isLibraryMediaPath(path string) bool {
+	ext := strings.ToLower(filepath.Ext(path))
+	return ext == ".mp3" || ext == ".flac" || ext == ".wav"
+}
+
+func libraryRelativePath(rootEval, path string) (string, bool) {
+	rel, err := filepath.Rel(rootEval, path)
+	if err != nil || rel == "." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || rel == ".." {
+		return "", false
+	}
+	return filepath.ToSlash(rel), true
+}
+
+func libraryEntryKey(root, rel string) string {
+	return root + "\x00" + rel
 }
 
 func (t LibraryTrack) matches(query string) bool {

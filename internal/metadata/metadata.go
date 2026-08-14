@@ -19,13 +19,14 @@ import (
 )
 
 type Tags struct {
-	Title       string
-	Artist      string
-	Album       string
-	Year        int
-	TrackNumber int
-	DurationMS  int64
-	Artwork     *Artwork
+	Title                 string
+	Artist                string
+	Album                 string
+	Year                  int
+	TrackNumber           int
+	DurationMS            int64
+	Artwork               *Artwork
+	ReplayGainTrackGainDB *float64
 }
 
 type Artwork struct {
@@ -170,6 +171,9 @@ func parseID3Frames(data []byte, version byte) Tags {
 		switch id {
 		case "TIT2", "TPE1", "TALB", "TYER", "TDRC", "TRCK", "TLEN":
 			tags.apply(id, decodeID3Text(payload))
+		case "TXXX":
+			key, value := decodeID3UserText(payload)
+			tags.apply(key, value)
 		case "APIC":
 			if tags.Artwork == nil {
 				tags.Artwork = parseAPIC(payload)
@@ -200,6 +204,10 @@ func (t *Tags) apply(key, value string) {
 		if n, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64); err == nil && n > 0 {
 			t.DurationMS = n
 		}
+	case "REPLAYGAIN_TRACK_GAIN":
+		if gain, ok := parseReplayGainDB(value); ok {
+			t.ReplayGainTrackGainDB = &gain
+		}
 	}
 }
 
@@ -225,6 +233,36 @@ func decodeID3Text(payload []byte) string {
 	default:
 		return string(data)
 	}
+}
+
+func decodeID3UserText(payload []byte) (string, string) {
+	if len(payload) == 0 {
+		return "", ""
+	}
+	encoding := payload[0]
+	data := payload[1:]
+	sep := textTerminatorIndex(data, encoding)
+	if sep < 0 {
+		return "", ""
+	}
+	desc := decodeID3Text(append([]byte{encoding}, data[:sep]...))
+	valueStart := sep + terminatorLen(encoding)
+	if valueStart > len(data) {
+		return strings.TrimSpace(desc), ""
+	}
+	value := decodeID3Text(append([]byte{encoding}, data[valueStart:]...))
+	return strings.TrimSpace(desc), strings.TrimSpace(value)
+}
+
+func parseReplayGainDB(value string) (float64, bool) {
+	value = strings.TrimSpace(strings.ToLower(value))
+	value = strings.TrimSuffix(value, "db")
+	value = strings.TrimSpace(value)
+	gain, err := strconv.ParseFloat(value, 64)
+	if err != nil {
+		return 0, false
+	}
+	return gain, true
 }
 
 func decodeUTF16(data []byte, allowBOM bool) string {

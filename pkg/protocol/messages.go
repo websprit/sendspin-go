@@ -63,9 +63,19 @@ type ArtworkChannel struct {
 	MediaHeight int    `json:"media_height"`
 }
 
-// VisualizerV1Support describes visualizer@v1 capabilities per spec
+// VisualizerV1Support describes visualizer@v1 capabilities per spec.
 type VisualizerV1Support struct {
-	BufferCapacity int `json:"buffer_capacity"`
+	Types          []string                   `json:"types,omitempty"`
+	RateMax        int                        `json:"rate_max,omitempty"`
+	Spectrum       *VisualizerSpectrumSupport `json:"spectrum,omitempty"`
+	BufferCapacity int                        `json:"buffer_capacity"`
+}
+
+type VisualizerSpectrumSupport struct {
+	NDispBins int     `json:"n_disp_bins,omitempty"`
+	Scale     string  `json:"scale,omitempty"`
+	FMin      float64 `json:"f_min,omitempty"`
+	FMax      float64 `json:"f_max,omitempty"`
 }
 
 type AudioFormat struct {
@@ -91,9 +101,11 @@ type ClientStateMessage struct {
 
 // PlayerState reports the player's current state per spec
 type PlayerState struct {
-	State  string `json:"state"`            // "synchronized", "error", or "external_source"
-	Volume int    `json:"volume,omitempty"` // 0-100, if volume command supported
-	Muted  bool   `json:"muted,omitempty"`  // if mute command supported
+	State             string   `json:"state"`                        // "synchronized", "error", or "external_source"
+	Volume            int      `json:"volume,omitempty"`             // 0-100, if volume command supported
+	Muted             bool     `json:"muted,omitempty"`              // if mute command supported
+	StaticDelayMS     *int     `json:"static_delay_ms,omitempty"`    // fixed output delay reported by the player
+	SupportedCommands []string `json:"supported_commands,omitempty"` // player commands the client currently supports
 }
 
 // ServerCommandMessage is sent as server/command with role-specific objects
@@ -148,15 +160,34 @@ type ArtworkStreamChannel struct {
 // StreamStart notifies the client of stream format (nested structure).
 // Player and Artwork fields are independent — a server may send either or both.
 type StreamStart struct {
-	Player            *StreamStartPlayer  `json:"player,omitempty"`
-	Artwork           *StreamStartArtwork `json:"artwork,omitempty"`
-	LifecycleSequence uint64              `json:"-"`
+	Player            *StreamStartPlayer     `json:"player,omitempty"`
+	Artwork           *StreamStartArtwork    `json:"artwork,omitempty"`
+	Visualizer        *StreamStartVisualizer `json:"visualizer,omitempty"`
+	LifecycleSequence uint64                 `json:"-"`
+}
+
+type StreamStartVisualizer struct {
+	Types           []string                   `json:"types"`
+	RateMax         int                        `json:"rate_max"`
+	TracksDownbeats *bool                      `json:"tracks_downbeats,omitempty"`
+	Spectrum        *VisualizerSpectrumSupport `json:"spectrum,omitempty"`
 }
 
 // ServerStateMessage is sent as server/state with role-specific objects
 type ServerStateMessage struct {
 	Metadata   *MetadataState   `json:"metadata,omitempty"`
 	Controller *ControllerState `json:"controller,omitempty"`
+	Color      *ColorState      `json:"color,omitempty"`
+}
+
+type ColorState struct {
+	Timestamp       int64 `json:"timestamp"`
+	BackgroundDark  []int `json:"background_dark,omitempty"`
+	BackgroundLight []int `json:"background_light,omitempty"`
+	Primary         []int `json:"primary,omitempty"`
+	Accent          []int `json:"accent,omitempty"`
+	OnDark          []int `json:"on_dark,omitempty"`
+	OnLight         []int `json:"on_light,omitempty"`
 }
 
 // MetadataState contains track metadata per spec (for metadata role).

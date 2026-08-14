@@ -29,3 +29,18 @@ type SeekableAudioSource interface {
 	PositionMS() int64
 	DurationMS() int64
 }
+
+// ArtworkAudioSource is an optional extension implemented by local file
+// sources that can expose embedded or sidecar album art for artwork@v1/color.
+type ArtworkAudioSource interface {
+	AudioSource
+	Artwork() (data []byte, contentType string, ok bool)
+}
+
+// LoudnessGainAudioSource is an optional extension implemented by local file
+// sources that expose track ReplayGain metadata. The value is dB and is only
+// applied when a group enables loudness normalization.
+type LoudnessGainAudioSource interface {
+	AudioSource
+	ReplayGainTrackGainDB() (float64, bool)
+}

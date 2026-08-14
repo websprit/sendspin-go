@@ -30,9 +30,11 @@ type ServerClient struct {
 	roles        []string
 	capabilities *protocol.PlayerV1Support
 
-	state  string
-	volume int
-	muted  bool
+	state             string
+	volume            int
+	muted             bool
+	staticDelayMS     int
+	supportedCommands []string
 
 	goodbyeReason   string // reason from the last client/goodbye, if any
 	groupID         string
@@ -43,6 +45,15 @@ type ServerClient struct {
 	flacEncoder   *encode.FLACEncoder
 	resampler     *audio.Resampler // non-nil only when source rate != 48kHz
 	bufferTracker *BufferTracker
+
+	artworkChannels []protocol.ArtworkChannel
+	artworkKey      string
+
+	visualizerSupport       *protocol.VisualizerV1Support
+	visualizerStarted       bool
+	visualizerLastSent      int64
+	visualizerPrevEnergy    float64
+	visualizerBufferTracker *BufferTracker
 
 	sendChan chan interface{}
 	done     chan struct{}
@@ -135,6 +146,39 @@ func (c *ServerClient) Muted() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.muted
+}
+
+// StaticDelayMS returns the client's reported fixed playback delay in
+// milliseconds. Safe to call concurrently with state updates.
+func (c *ServerClient) StaticDelayMS() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.staticDelayMS
+}
+
+// BufferCapacityBytes returns the player buffer capacity advertised in
+// client/hello. Safe to call concurrently with state updates.
+func (c *ServerClient) BufferCapacityBytes() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.capabilities == nil {
+		return 0
+	}
+	return c.capabilities.BufferCapacity
+}
+
+// SupportedCommands returns the player's currently reported command set. If
+// client/state has not reported commands yet, it falls back to client/hello.
+func (c *ServerClient) SupportedCommands() []string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	commands := c.supportedCommands
+	if len(commands) == 0 && c.capabilities != nil {
+		commands = c.capabilities.SupportedCommands
+	}
+	out := make([]string, len(commands))
+	copy(out, commands)
+	return out
 }
 
 // setGoodbyeReason records the reason from a client/goodbye message.

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -97,6 +98,32 @@ func TestNewServer(t *testing.T) {
 				t.Error("name should have been set to default")
 			}
 		})
+	}
+}
+
+func TestNewServerSecureIdentityUsesPersistedPublicKeyServerID(t *testing.T) {
+	identityPath := filepath.Join(t.TempDir(), "server.identity")
+
+	first, err := NewServer(ServerConfig{
+		Source:             NewTestTone(48000, 2),
+		SecureIdentityPath: identityPath,
+	})
+	if err != nil {
+		t.Fatalf("new first secure server: %v", err)
+	}
+	second, err := NewServer(ServerConfig{
+		Source:             NewTestTone(48000, 2),
+		SecureIdentityPath: identityPath,
+	})
+	if err != nil {
+		t.Fatalf("new second secure server: %v", err)
+	}
+
+	if len(first.serverID) != 43 {
+		t.Fatalf("secure server_id length = %d, want base64url public key length 43 (%q)", len(first.serverID), first.serverID)
+	}
+	if second.serverID != first.serverID {
+		t.Fatalf("secure server_id changed across reload: %q -> %q", first.serverID, second.serverID)
 	}
 }
 
@@ -703,15 +730,15 @@ func TestServer_ActivateRolesDefault(t *testing.T) {
 		t.Fatalf("NewServer: %v", err)
 	}
 
-	got := s.activateRoles([]string{"player@v1", "metadata@v1", "controller@v1", "artwork@v1"})
+	got := s.activateRoles([]string{"player@v1", "metadata@v1", "controller@v1", "artwork@v1", "visualizer@v1", "color@v1"})
 
-	want := map[string]bool{"player@v1": true, "metadata@v1": true, "controller@v1": true}
+	want := map[string]bool{"player@v1": true, "metadata@v1": true, "controller@v1": true, "artwork@v1": true, "visualizer@v1": true, "color@v1": true}
 	gotSet := make(map[string]bool)
 	for _, r := range got {
 		gotSet[r] = true
 	}
 	if len(gotSet) != len(want) {
-		t.Errorf("activateRoles default = %v, want player+metadata+controller", got)
+		t.Errorf("activateRoles default = %v, want player+metadata+controller+artwork+visualizer+color", got)
 	}
 	for r := range want {
 		if !gotSet[r] {

@@ -5,6 +5,7 @@ package sendspin
 import (
 	"io"
 	"log"
+	"math"
 	"sync"
 
 	"github.com/Sendspin/sendspin-go/pkg/audio/encode"
@@ -14,24 +15,33 @@ import (
 type groupRuntime struct {
 	mu sync.Mutex
 
-	name          string
-	sourceSpec    SourceSpec
-	source        AudioSource
-	preloadSpec   SourceSpec
-	preloadSource AudioSource
-	group         *Group
-	readErrors    int
-	eofReported   bool
-	closed        bool
+	name                     string
+	sourceSpec               SourceSpec
+	source                   AudioSource
+	preloadSpec              SourceSpec
+	preloadSource            AudioSource
+	preloadDSPProcessor      *dspProcessor
+	takenPreloadDSPProcessor *dspProcessor
+	group                    *Group
+	readErrors               int
+	eofReported              bool
+	closed                   bool
+	clockMicros              func() int64
+	dsp                      DSPSpec
+	dspProcessor             *dspProcessor
+	suppressCrossfade        bool
 }
 
 func newGroupRuntime(id, name string, sourceSpec SourceSpec, source AudioSource, clockMicros func() int64, controllerConfig *ControllerConfig) *groupRuntime {
 	r := &groupRuntime{
-		name:       name,
-		sourceSpec: sourceSpec,
-		source:     source,
-		group:      NewGroup(id),
+		name:        name,
+		sourceSpec:  sourceSpec,
+		source:      source,
+		group:       NewGroup(id),
+		clockMicros: clockMicros,
+		dsp:         DSPSpec{},
 	}
+	r.dspProcessor = newDSPProcessor(r.dsp, source.SampleRate(), source.Channels())
 	r.group.RegisterRole(NewMetadataRole(MetadataConfig{
 		GetMetadata: r.metadata,
 		ClockMicros: clockMicros,
@@ -50,6 +60,7 @@ func newGroupRuntime(id, name string, sourceSpec SourceSpec, source AudioSource,
 	if controllerConfig != nil {
 		r.group.RegisterRole(NewControllerRole(*controllerConfig))
 	}
+	r.group.RegisterRole(NewMediaRole(r))
 	return r
 }
 
@@ -64,6 +75,12 @@ func (r *groupRuntime) streamAt(currentTime int64, debug bool) bool {
 	playbackTime := currentTime + int64(playAheadMs)*1000
 	chunkSamples := (r.source.SampleRate() * ChunkDurationMs) / 1000
 	totalSamples := chunkSamples * r.source.Channels()
+	chunkStartMS := int64(0)
+	hasChunkStartMS := false
+	if seekable, ok := r.source.(SeekableAudioSource); ok {
+		chunkStartMS = seekable.PositionMS()
+		hasChunkStartMS = true
+	}
 	samples := make([]int32, totalSamples)
 	n := 0
 	var err error
@@ -112,11 +129,102 @@ func (r *groupRuntime) streamAt(currentTime int64, debug bool) bool {
 		return false
 	}
 	r.readErrors = 0
+	processed := false
+	samples, processed = r.applyCrossfadeLocked(samples[:n], chunkStartMS, hasChunkStartMS)
+	if !processed {
+		samples = r.applyDSPLocked(samples)
+	}
 
 	for _, c := range r.group.Clients() {
-		r.sendSamples(c, currentTime, playbackTime, samples[:n], debug)
+		r.sendArtworkColorAndVisualizer(c, currentTime, playbackTime, samples)
+		r.sendSamples(c, currentTime, playbackTime, samples, debug)
 	}
 	return false
+}
+
+func (r *groupRuntime) applyDSPLocked(samples []int32) []int32 {
+	if r.dspProcessor == nil || r.dspProcessor.sampleRate != r.source.SampleRate() || r.dspProcessor.channels != r.source.Channels() || r.dspProcessor.spec != r.dsp {
+		r.dspProcessor = newDSPProcessor(r.dsp, r.source.SampleRate(), r.source.Channels())
+	}
+	return r.dspProcessor.Apply(samples, r.source)
+}
+
+func (r *groupRuntime) applyCrossfadeLocked(samples []int32, chunkStartMS int64, hasChunkStartMS bool) ([]int32, bool) {
+	if r.dsp.CrossfadeMS <= 0 || r.preloadSource == nil || len(samples) == 0 {
+		return samples, false
+	}
+	currentSeekable, ok := r.source.(SeekableAudioSource)
+	if !ok || currentSeekable.DurationMS() <= 0 {
+		return samples, false
+	}
+	if _, ok := r.preloadSource.(SeekableAudioSource); !ok {
+		return samples, false
+	}
+	if r.source.SampleRate() != r.preloadSource.SampleRate() || r.source.Channels() != r.preloadSource.Channels() {
+		return samples, false
+	}
+	if !hasChunkStartMS {
+		chunkStartMS = currentSeekable.PositionMS()
+	}
+	remainingMS := currentSeekable.DurationMS() - chunkStartMS
+	chunkDurationMS := int64(len(samples)) * 1000 / int64(r.source.SampleRate()*r.source.Channels())
+	if r.suppressCrossfade {
+		if remainingMS > int64(r.dsp.CrossfadeMS)+chunkDurationMS {
+			r.suppressCrossfade = false
+		} else {
+			return samples, false
+		}
+	}
+	if remainingMS < 0 || remainingMS > int64(r.dsp.CrossfadeMS)+chunkDurationMS {
+		return samples, false
+	}
+	crossfadeSamples := int64(r.dsp.CrossfadeMS) * int64(r.source.SampleRate()*r.source.Channels()) / 1000
+	if crossfadeSamples <= 0 {
+		return samples, false
+	}
+	start := 1 - float64(remainingMS)/float64(r.dsp.CrossfadeMS)
+	step := 1 / float64(crossfadeSamples)
+	if math.IsInf(step, 0) || math.IsNaN(step) {
+		return samples, false
+	}
+	offset := 0
+	if start < 0 {
+		offset = int(math.Ceil(-start / step))
+		if offset >= len(samples) {
+			return samples, false
+		}
+		start += float64(offset) * step
+	}
+	next := make([]int32, len(samples)-offset)
+	n, err := readFullLike(r.preloadSource, next)
+	if n <= 0 || (err != nil && err != io.EOF) {
+		return samples, false
+	}
+	next = next[:n]
+	currentProcessed := r.applyDSPLocked(samples)
+	if r.preloadDSPProcessor == nil || r.preloadDSPProcessor.sampleRate != r.preloadSource.SampleRate() || r.preloadDSPProcessor.channels != r.preloadSource.Channels() || r.preloadDSPProcessor.spec != r.dsp {
+		r.preloadDSPProcessor = newDSPProcessor(r.dsp, r.preloadSource.SampleRate(), r.preloadSource.Channels())
+	}
+	nextProcessed := r.preloadDSPProcessor.Apply(next, r.preloadSource)
+	return mixEqualPowerAt(currentProcessed, nextProcessed, offset, start, step), true
+}
+
+func readFullLike(source AudioSource, samples []int32) (int, error) {
+	n := 0
+	for n < len(samples) {
+		read, err := source.Read(samples[n:])
+		if read < 0 || read > len(samples)-n {
+			return n, io.ErrUnexpectedEOF
+		}
+		n += read
+		if err != nil {
+			return n, err
+		}
+		if read == 0 {
+			return n, io.ErrNoProgress
+		}
+	}
+	return n, nil
 }
 
 func (r *groupRuntime) metadata() (string, string, string) {
@@ -273,6 +381,11 @@ func (r *groupRuntime) setPreloadedSource(spec SourceSpec, source AudioSource) e
 	}
 	r.preloadSpec = spec
 	r.preloadSource = source
+	if source == nil {
+		r.preloadDSPProcessor = nil
+	} else {
+		r.preloadDSPProcessor = newDSPProcessor(r.dsp, source.SampleRate(), source.Channels())
+	}
 	return nil
 }
 
@@ -284,6 +397,7 @@ func (r *groupRuntime) clearPreloadedSource() {
 	}
 	r.preloadSpec = SourceSpec{}
 	r.preloadSource = nil
+	r.preloadDSPProcessor = nil
 }
 
 func (r *groupRuntime) hasPreloadedSource(spec SourceSpec) bool {
@@ -313,8 +427,10 @@ func (r *groupRuntime) takePreloadedSource(spec SourceSpec) AudioSource {
 		return nil
 	}
 	source := r.preloadSource
+	r.takenPreloadDSPProcessor = r.preloadDSPProcessor
 	r.preloadSpec = SourceSpec{}
 	r.preloadSource = nil
+	r.preloadDSPProcessor = nil
 	return source
 }
 
@@ -329,6 +445,13 @@ func (r *groupRuntime) swapToPreparedSource(spec SourceSpec, source AudioSource)
 	r.sourceSpec = spec
 	r.readErrors = 0
 	r.eofReported = false
+	if r.takenPreloadDSPProcessor != nil {
+		r.dspProcessor = r.takenPreloadDSPProcessor
+		r.takenPreloadDSPProcessor = nil
+	} else {
+		r.dspProcessor = newDSPProcessor(r.dsp, source.SampleRate(), source.Channels())
+		r.suppressCrossfade = true
+	}
 	_ = old.Close()
 	r.mu.Unlock()
 
@@ -349,8 +472,13 @@ func (r *groupRuntime) swapToPreloaded(spec SourceSpec) bool {
 	r.sourceSpec = spec
 	r.preloadSpec = SourceSpec{}
 	r.preloadSource = nil
+	r.dspProcessor = r.preloadDSPProcessor
+	r.preloadDSPProcessor = nil
 	r.readErrors = 0
 	r.eofReported = false
+	if r.dspProcessor == nil {
+		r.dspProcessor = newDSPProcessor(r.dsp, r.source.SampleRate(), r.source.Channels())
+	}
 	_ = old.Close()
 	r.mu.Unlock()
 
@@ -376,7 +504,30 @@ func (r *groupRuntime) Close() error {
 	}
 	r.preloadSpec = SourceSpec{}
 	r.preloadSource = nil
+	r.preloadDSPProcessor = nil
 	return sourceErr
+}
+
+func (r *groupRuntime) setDSP(spec DSPSpec) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	spec = dspSpecOrDefault(&spec)
+	if r.dsp == spec {
+		return
+	}
+	r.dsp = spec
+	if r.source != nil {
+		r.dspProcessor = newDSPProcessor(spec, r.source.SampleRate(), r.source.Channels())
+	}
+	if r.preloadSource != nil {
+		r.preloadDSPProcessor = newDSPProcessor(spec, r.preloadSource.SampleRate(), r.preloadSource.Channels())
+	}
+}
+
+func (r *groupRuntime) suppressNextCrossfade() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.suppressCrossfade = true
 }
 
 func (r *groupRuntime) positionMS() (int64, bool) {
@@ -418,4 +569,9 @@ func resetClientStreamLocked(c *ServerClient) {
 	c.flacEncoder = nil
 	c.resampler = nil
 	c.bufferTracker = nil
+	c.artworkKey = ""
+	c.visualizerStarted = false
+	c.visualizerLastSent = 0
+	c.visualizerPrevEnergy = 0
+	c.visualizerBufferTracker = nil
 }

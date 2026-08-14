@@ -37,6 +37,9 @@ func (s *JSONMultiroomStore) Load(ctx context.Context) (MultiroomSnapshot, error
 	if err := json.Unmarshal(data, &snapshot); err != nil {
 		return MultiroomSnapshot{}, fmt.Errorf("decode multiroom state: %w", err)
 	}
+	if snapshot.NamedPlaylists == nil {
+		snapshot.NamedPlaylists = make(map[string]PlaylistSpec)
+	}
 	for id, speaker := range snapshot.Speakers {
 		speaker.Online = false
 		snapshot.Speakers[id] = speaker

@@ -29,6 +29,11 @@ type ServerConfigFile struct {
 	ControlToken    string   `yaml:"control_token,omitempty"`
 	MultiroomState  string   `yaml:"multiroom_state,omitempty"`
 	LibraryRoots    []string `yaml:"library_roots,omitempty"`
+	LibraryIndex    string   `yaml:"library_index,omitempty"`
+	// SecureIdentityPath persists the Curve25519 server identity used by the
+	// opt-in encrypted transport foundation. Empty keeps legacy plaintext
+	// behavior unchanged.
+	SecureIdentityPath string `yaml:"secure_identity_path,omitempty"`
 }
 
 // LoadServerConfig searches for a server.yaml and returns its parsed contents
@@ -117,6 +122,12 @@ func (c *ServerConfigFile) AsStringMap() map[string]string {
 	}
 	if len(c.LibraryRoots) != 0 {
 		m["library_root"] = strings.Join(c.LibraryRoots, string(os.PathListSeparator))
+	}
+	if c.LibraryIndex != "" {
+		m["library_index"] = c.LibraryIndex
+	}
+	if c.SecureIdentityPath != "" {
+		m["secure_identity_path"] = c.SecureIdentityPath
 	}
 	return m
 }

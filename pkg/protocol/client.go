@@ -32,6 +32,12 @@ const (
 
 	// ArtworkChannelCount is the maximum number of artwork channels the spec allocates binary IDs for.
 	ArtworkChannelCount = 4
+
+	// Visualizer binary message type IDs per spec.
+	VisualizerLoudnessMessageType = 16
+	VisualizerFPeakMessageType    = 18
+	VisualizerSpectrumMessageType = 19
+	VisualizerPeakMessageType     = 20
 )
 
 // Heartbeat parameters. Vars (not consts) so tests can override with shorter

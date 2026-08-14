@@ -82,6 +82,12 @@ func (s *Server) handleClientState(c *ServerClient, payload interface{}) {
 		c.state = stateMsg.Player.State
 		c.volume = stateMsg.Player.Volume
 		c.muted = stateMsg.Player.Muted
+		if stateMsg.Player.StaticDelayMS != nil {
+			c.staticDelayMS = *stateMsg.Player.StaticDelayMS
+		}
+		if stateMsg.Player.SupportedCommands != nil {
+			c.supportedCommands = append(c.supportedCommands[:0], stateMsg.Player.SupportedCommands...)
+		}
 		c.mu.Unlock()
 
 		if s.config.Debug {

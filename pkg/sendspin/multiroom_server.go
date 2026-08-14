@@ -117,6 +117,7 @@ func (m *serverMultiroomCoordinator) Apply(ctx context.Context, cmd MultiroomCom
 	var preloadSwapGroupID string
 	var preloadSwapSpec SourceSpec
 	var preloadSwapRuntime *groupRuntime
+	var suppressCrossfadeGroupID string
 	reservedPreload := false
 	closePrepared := true
 	defer func() {
@@ -137,12 +138,14 @@ func (m *serverMultiroomCoordinator) Apply(ctx context.Context, cmd MultiroomCom
 			switch cmd.Control {
 			case PlaybackControlNext, PlaybackControlPrevious:
 				needsSource = true
+				suppressCrossfadeGroupID = id
 			case PlaybackControlPlay:
 				needsSource = runtime != nil && runtime.group.PlaybackState() == "stopped"
 			case PlaybackControlTrackEnded:
 				needsSource = candidate.Snapshot.Groups[id].Playlist != nil && candidate.Snapshot.Groups[id].PlaybackState == "playing"
 			case PlaybackControlSeek, PlaybackControlSeekRelative:
 				needsSource = true
+				suppressCrossfadeGroupID = id
 			}
 		}
 		if !needsSource {
@@ -164,6 +167,9 @@ func (m *serverMultiroomCoordinator) Apply(ctx context.Context, cmd MultiroomCom
 			return MultiroomResult{}, fmt.Errorf("open group source: %w", err)
 		}
 		preparedGroupID = id
+		if suppressCrossfadeGroupID == "" && id == strings.TrimSpace(cmd.GroupID) && cmd.Control != PlaybackControlTrackEnded {
+			suppressCrossfadeGroupID = id
+		}
 		if (cmd.Control == PlaybackControlSeek || cmd.Control == PlaybackControlSeekRelative) && id == strings.TrimSpace(cmd.GroupID) {
 			seekable, ok := prepared.(SeekableAudioSource)
 			if !ok {
@@ -223,7 +229,7 @@ func (m *serverMultiroomCoordinator) Apply(ctx context.Context, cmd MultiroomCom
 	}
 	// Once durable state has been replaced, finish the in-memory commit even if
 	// the HTTP client disconnects. On restart the same desired state is loaded.
-	if m.reconcile(candidate.Snapshot, preparedGroupID, prepared) {
+	if m.reconcile(candidate.Snapshot, preparedGroupID, prepared, suppressCrossfadeGroupID) {
 		closePrepared = false
 	}
 	result, err := m.state.Apply(context.WithoutCancel(ctx), cmd)
@@ -321,7 +327,7 @@ func nextPreloadSourceSpec(playlist *PlaylistSpec, playbackState string) (Source
 	return source, true
 }
 
-func (m *serverMultiroomCoordinator) reconcile(snapshot MultiroomSnapshot, preparedGroupID string, prepared AudioSource) bool {
+func (m *serverMultiroomCoordinator) reconcile(snapshot MultiroomSnapshot, preparedGroupID string, prepared AudioSource, suppressCrossfadeGroupID string) bool {
 	m.server.runtimesMu.Lock()
 	defer m.server.runtimesMu.Unlock()
 	preparedConsumed := false
@@ -330,6 +336,9 @@ func (m *serverMultiroomCoordinator) reconcile(snapshot MultiroomSnapshot, prepa
 		runtime := m.server.runtimes[id]
 		if runtime == nil {
 			runtime = newGroupRuntime(id, spec.Name, spec.Source, prepared, m.server.getClockMicros, m.server.controllerConfig(id, spec.Playlist))
+			if id == suppressCrossfadeGroupID {
+				runtime.suppressCrossfade = true
+			}
 			m.server.runtimes[id] = runtime
 			preparedConsumed = true
 		} else if id == preparedGroupID && prepared != nil {
@@ -342,12 +351,16 @@ func (m *serverMultiroomCoordinator) reconcile(snapshot MultiroomSnapshot, prepa
 			}
 			_ = runtime.Close()
 			runtime = replacement
+			if id == suppressCrossfadeGroupID {
+				runtime.suppressCrossfade = true
+			}
 			m.server.runtimes[id] = replacement
 			preparedConsumed = true
 		}
 		runtime.mu.Lock()
 		runtime.name = spec.Name
 		runtime.mu.Unlock()
+		runtime.setDSP(spec.DSP)
 		runtime.group.SetPlaybackState(spec.PlaybackState)
 		if controller, ok := runtime.group.GetRole("controller").(*ControllerGroupRole); ok && spec.Playlist != nil {
 			controller.SetRepeat(spec.Playlist.Repeat)
@@ -417,6 +430,9 @@ func (m *serverMultiroomCoordinator) connectClient(client *ServerClient) *groupR
 	speaker.Volume = client.Volume()
 	speaker.Muted = client.Muted()
 	speaker.Codec = client.Codec()
+	speaker.StaticDelayMS = client.StaticDelayMS()
+	speaker.BufferCapacityBytes = client.BufferCapacityBytes()
+	speaker.SupportedCommands = client.SupportedCommands()
 	m.state.speakers[client.ID()] = speaker
 	group := m.state.groups[groupID]
 	group.Members[client.ID()] = struct{}{}
@@ -459,6 +475,9 @@ func (m *serverMultiroomCoordinator) clientStateChanged(client *ServerClient) {
 	speaker.Volume = client.Volume()
 	speaker.Muted = client.Muted()
 	speaker.Codec = client.Codec()
+	speaker.StaticDelayMS = client.StaticDelayMS()
+	speaker.BufferCapacityBytes = client.BufferCapacityBytes()
+	speaker.SupportedCommands = client.SupportedCommands()
 	m.state.speakers[client.ID()] = speaker
 	m.state.recordEventLocked(MultiroomEventSpeakerUpdated, speaker.GroupID)
 }

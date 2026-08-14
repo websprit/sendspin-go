@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -73,6 +74,41 @@ func TestServerClient_HasRole(t *testing.T) {
 	}
 }
 
+func TestMediaRoleSupportExtractedFromClientHello(t *testing.T) {
+	hello := protocol.ClientHello{
+		ArtworkV1Support: &protocol.ArtworkV1Support{Channels: []protocol.ArtworkChannel{
+			{Source: "album", Format: "jpeg"},
+			{Source: "album", Format: "png"},
+			{Source: "artist", Format: "png"},
+			{Source: "album", Format: "bmp"},
+			{Source: "album", Format: "jpeg"},
+		}},
+		VisualizerV1Support: &protocol.VisualizerV1Support{
+			Types:          []string{"loudness", "peak"},
+			RateMax:        30,
+			Spectrum:       &protocol.VisualizerSpectrumSupport{NDispBins: 12, Scale: "log", FMin: 20, FMax: 20_000},
+			BufferCapacity: 8192,
+		},
+	}
+
+	artwork := artworkChannelsFromHello(hello)
+	if len(artwork) != protocol.ArtworkChannelCount {
+		t.Fatalf("artwork channel count = %d, want cap %d", len(artwork), protocol.ArtworkChannelCount)
+	}
+	if artwork[1].Format != "png" {
+		t.Fatalf("artwork channels not preserved: %#v", artwork)
+	}
+
+	visualizer := visualizerSupportFromHello(hello)
+	if visualizer == nil || visualizer.RateMax != 30 || visualizer.Spectrum == nil || visualizer.Spectrum.NDispBins != 12 {
+		t.Fatalf("visualizer support = %#v", visualizer)
+	}
+	visualizer.Types[0] = "tampered"
+	if hello.VisualizerV1Support.Types[0] == "tampered" {
+		t.Fatal("visualizer support aliases hello slices")
+	}
+}
+
 // TestServerClient_SendBufferFull guards the back-pressure behavior: Send
 // must not block when the buffered sendChan is full. Returning an error
 // lets the caller decide whether to drop, log, or disconnect.
@@ -109,10 +145,15 @@ func TestServerClient_SendBinaryBufferFull(t *testing.T) {
 // so their shape is load-bearing for M3's role handlers.
 func TestServerClient_StateAccessors(t *testing.T) {
 	sc := &ServerClient{
-		state:  "synchronized",
-		volume: 72,
-		muted:  true,
-		codec:  "opus",
+		state:             "synchronized",
+		volume:            72,
+		muted:             true,
+		codec:             "opus",
+		staticDelayMS:     250,
+		supportedCommands: []string{"volume", "mute", "set_static_delay"},
+		capabilities: &protocol.PlayerV1Support{
+			BufferCapacity: 2_000_000,
+		},
 	}
 
 	if got := sc.State(); got != "synchronized" {
@@ -126,6 +167,20 @@ func TestServerClient_StateAccessors(t *testing.T) {
 	}
 	if got := sc.Codec(); got != "opus" {
 		t.Errorf("Codec() = %q, want %q", got, "opus")
+	}
+	if got := sc.StaticDelayMS(); got != 250 {
+		t.Errorf("StaticDelayMS() = %d, want 250", got)
+	}
+	if got := sc.BufferCapacityBytes(); got != 2_000_000 {
+		t.Errorf("BufferCapacityBytes() = %d, want 2000000", got)
+	}
+	commands := sc.SupportedCommands()
+	if strings.Join(commands, ",") != "volume,mute,set_static_delay" {
+		t.Errorf("SupportedCommands() = %v", commands)
+	}
+	commands[0] = "tampered"
+	if got := strings.Join(sc.SupportedCommands(), ","); got != "volume,mute,set_static_delay" {
+		t.Errorf("SupportedCommands() returned aliased slice: %v", got)
 	}
 }
 

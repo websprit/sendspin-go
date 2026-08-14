@@ -88,6 +88,7 @@ type Receiver struct {
 	mergedMetadata   Metadata
 	pendingMetadata  []*protocol.MetadataState
 	clockNow         func() int64
+	configMu         stdsync.Mutex
 }
 
 func NewReceiver(config ReceiverConfig) (*Receiver, error) {
@@ -199,7 +200,7 @@ func (r *Receiver) Connect() error {
 		PlayerV1Support: protocol.PlayerV1Support{
 			SupportedFormats:  supportedFormats,
 			BufferCapacity:    r.config.BufferCapacity,
-			SupportedCommands: []string{"volume", "mute"},
+			SupportedCommands: playerSupportedCommands(),
 		},
 		ArtworkV1Support: &protocol.ArtworkV1Support{
 			Channels: []protocol.ArtworkChannel{
@@ -245,6 +246,27 @@ func (r *Receiver) Connect() error {
 	go r.metadataApplyLoop()
 
 	return nil
+}
+
+func (r *Receiver) setStaticDelay(staticDelayMS int) {
+	if staticDelayMS < 0 {
+		staticDelayMS = 0
+	}
+	if staticDelayMS > maxStaticDelayMs {
+		staticDelayMS = maxStaticDelayMs
+	}
+	r.configMu.Lock()
+	r.config.StaticDelayMs = staticDelayMS
+	r.configMu.Unlock()
+	if r.scheduler != nil {
+		r.scheduler.SetStaticDelay(staticDelayMS)
+	}
+}
+
+func (r *Receiver) staticDelayMS() int {
+	r.configMu.Lock()
+	defer r.configMu.Unlock()
+	return r.config.StaticDelayMs
 }
 
 func (r *Receiver) handleStreamStart() {
@@ -294,7 +316,7 @@ func (r *Receiver) handleStreamStart() {
 				continue
 			}
 			newCtx, newCancel := context.WithCancel(r.ctx)
-			newScheduler := NewScheduler(r.clockSync, r.config.BufferMs, r.config.StaticDelayMs)
+			newScheduler := NewScheduler(r.clockSync, r.config.BufferMs, r.staticDelayMS())
 
 			// Swap the stream-scoped state under the lock, capturing the
 			// previous scheduler/cancel so we can tear them down after

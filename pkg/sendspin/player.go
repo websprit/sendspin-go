@@ -260,6 +260,8 @@ func (p *Player) buildReceiver(addr string) (*Receiver, error) {
 				p.SetVolume(cmd.Volume)
 			case "mute":
 				p.Mute(cmd.Mute)
+			case "set_static_delay":
+				p.SetStaticDelay(cmd.StaticDelayMS)
 			}
 		},
 	})
@@ -658,6 +660,29 @@ func (p *Player) Mute(muted bool) error {
 	return nil
 }
 
+func (p *Player) SetStaticDelay(staticDelayMS int) error {
+	if staticDelayMS < 0 {
+		staticDelayMS = 0
+	}
+	if staticDelayMS > maxStaticDelayMs {
+		staticDelayMS = maxStaticDelayMs
+	}
+	p.stateMu.Lock()
+	p.config.StaticDelayMs = staticDelayMS
+	r := p.receiver
+	connected := p.state.Connected
+	p.stateMu.Unlock()
+
+	if r != nil {
+		r.setStaticDelay(staticDelayMS)
+	}
+	if r != nil && connected {
+		p.sendState()
+	}
+	p.notifyStateChange()
+	return nil
+}
+
 func (p *Player) Status() PlayerState {
 	p.stateMu.Lock()
 	defer p.stateMu.Unlock()
@@ -827,11 +852,18 @@ func (p *Player) sendState() error {
 	if r == nil || r.client == nil {
 		return nil
 	}
+	staticDelayMS := p.config.StaticDelayMs
 	return r.client.SendState(protocol.PlayerState{
-		State:  "synchronized",
-		Volume: s.Volume,
-		Muted:  s.Muted,
+		State:             "synchronized",
+		Volume:            s.Volume,
+		Muted:             s.Muted,
+		StaticDelayMS:     &staticDelayMS,
+		SupportedCommands: playerSupportedCommands(),
 	})
+}
+
+func playerSupportedCommands() []string {
+	return []string{"volume", "mute", "set_static_delay"}
 }
 
 func (p *Player) notifyStateChange() {

@@ -22,6 +22,7 @@ discover_clients: true
 daemon: true
 control_token: "secret"
 multiroom_state: "/var/lib/sendspin/multiroom.json"
+secure_identity_path: "/var/lib/sendspin/server.identity"
 `
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatalf("seed: %v", err)
@@ -67,6 +68,9 @@ multiroom_state: "/var/lib/sendspin/multiroom.json"
 	if cfg.ControlToken != "secret" || cfg.MultiroomState != "/var/lib/sendspin/multiroom.json" {
 		t.Errorf("control config = token %q state %q", cfg.ControlToken, cfg.MultiroomState)
 	}
+	if cfg.SecureIdentityPath != "/var/lib/sendspin/server.identity" {
+		t.Errorf("secure_identity_path = %q", cfg.SecureIdentityPath)
+	}
 }
 
 func TestLoadServerConfig_MissingFileIsNotAnError(t *testing.T) {
@@ -106,11 +110,13 @@ func TestApplyEnvAndFile_ServerEnvPrefix(t *testing.T) {
 	fs := flag.NewFlagSet("server", flag.ContinueOnError)
 	port := fs.Int("port", 8927, "port")
 	audio := fs.String("audio", "", "audio source")
+	secureIdentityPath := fs.String("secure-identity-path", "", "secure identity path")
 	if err := fs.Parse(nil); err != nil {
 		t.Fatalf("parse: %v", err)
 	}
 	t.Setenv("SENDSPIN_SERVER_PORT", "9999")
 	t.Setenv("SENDSPIN_SERVER_AUDIO", "/srv/env.flac")
+	t.Setenv("SENDSPIN_SERVER_SECURE_IDENTITY_PATH", "/var/lib/sendspin/env.identity")
 
 	if err := ApplyEnvAndFile(fs, map[string]bool{}, ServerEnvPrefix, nil); err != nil {
 		t.Fatalf("apply: %v", err)
@@ -120,5 +126,26 @@ func TestApplyEnvAndFile_ServerEnvPrefix(t *testing.T) {
 	}
 	if *audio != "/srv/env.flac" {
 		t.Errorf("audio = %q", *audio)
+	}
+	if *secureIdentityPath != "/var/lib/sendspin/env.identity" {
+		t.Errorf("secure identity path = %q", *secureIdentityPath)
+	}
+}
+
+func TestApplyEnvAndFile_ServerSecureConfigFileKeys(t *testing.T) {
+	fs := flag.NewFlagSet("server", flag.ContinueOnError)
+	secureIdentityPath := fs.String("secure-identity-path", "", "secure identity path")
+	if err := fs.Parse(nil); err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	cfg := (&ServerConfigFile{
+		SecureIdentityPath: "/var/lib/sendspin/file.identity",
+	}).AsStringMap()
+
+	if err := ApplyEnvAndFile(fs, map[string]bool{}, ServerEnvPrefix, cfg); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if *secureIdentityPath != "/var/lib/sendspin/file.identity" {
+		t.Errorf("secure identity path = %q", *secureIdentityPath)
 	}
 }

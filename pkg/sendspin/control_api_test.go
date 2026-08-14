@@ -77,6 +77,33 @@ func TestControlAPI_SnapshotAndGroupLifecycle(t *testing.T) {
 	}
 }
 
+func TestControlAPI_DSPPatchStrictValidation(t *testing.T) {
+	handler := newControlAPITestHandler(t, "")
+
+	body := `{"dsp":{"crossfade_ms":1500,"gain_db":-3.5,"loudness_normalization":true,"eq":{"low_db":1.5,"mid_db":-1,"high_db":2}}}`
+	resp := controlAPIRequest(t, handler, http.MethodPatch, "/api/v1/groups/default", body, nil)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("dsp patch status = %d, body %s", resp.Code, resp.Body.String())
+	}
+	var result MultiroomResult
+	if err := json.Unmarshal(resp.Body.Bytes(), &result); err != nil {
+		t.Fatalf("decode result: %v", err)
+	}
+	got := result.Snapshot.Groups["default"].DSP
+	if got.CrossfadeMS != 1500 || got.GainDB != -3.5 || !got.LoudnessNormalization ||
+		got.EQ.LowDB != 1.5 || got.EQ.MidDB != -1 || got.EQ.HighDB != 2 {
+		t.Fatalf("snapshot dsp = %#v", got)
+	}
+	resp = controlAPIRequest(t, handler, http.MethodPatch, "/api/v1/groups/default", `{"dsp":{"gain_db":13}}`, nil)
+	if resp.Code != http.StatusBadRequest {
+		t.Fatalf("invalid gain status = %d, body %s", resp.Code, resp.Body.String())
+	}
+	resp = controlAPIRequest(t, handler, http.MethodPatch, "/api/v1/groups/default", `{"dsp":{"eq":{"bass_db":1}}}`, nil)
+	if resp.Code != http.StatusBadRequest {
+		t.Fatalf("unknown dsp field status = %d, body %s", resp.Code, resp.Body.String())
+	}
+}
+
 func TestControlAPI_PlaylistTransportControls(t *testing.T) {
 	handler := newControlAPITestHandler(t, "")
 	createBody := `{"id":"kitchen","playlist":{"tracks":[{"uri":"one.mp3"},{"uri":"two.mp3"}],"current_index":0,"repeat":"all"}}`
@@ -96,6 +123,95 @@ func TestControlAPI_PlaylistTransportControls(t *testing.T) {
 	group := result.Snapshot.Groups["kitchen"]
 	if group.Source.URI != "two.mp3" || group.Playlist == nil || group.Playlist.CurrentIndex != 1 {
 		t.Fatalf("next group = %+v", group)
+	}
+}
+
+func TestControlAPI_NamedPlaylistsAndQueueCommands(t *testing.T) {
+	handler := newControlAPITestHandler(t, "")
+
+	resp := controlAPIRequest(t, handler, http.MethodPut, "/api/v1/playlists/favorites", `{"tracks":[{"uri":"one.mp3"},{"uri":"two.mp3"}],"current_index":0,"repeat":"all"}`, nil)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("save playlist status = %d, body %s", resp.Code, resp.Body.String())
+	}
+	var saved MultiroomResult
+	if err := json.Unmarshal(resp.Body.Bytes(), &saved); err != nil {
+		t.Fatalf("decode saved playlist: %v", err)
+	}
+	if saved.Event.Type != MultiroomEventPlaylistSaved || saved.Snapshot.NamedPlaylists["favorites"].Tracks[1].URI != "two.mp3" {
+		t.Fatalf("saved playlist result = %+v", saved)
+	}
+
+	resp = controlAPIRequest(t, handler, http.MethodGet, "/api/v1/playlists", "", nil)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("list playlists status = %d, body %s", resp.Code, resp.Body.String())
+	}
+	var listed struct {
+		Playlists map[string]PlaylistSpec `json:"playlists"`
+	}
+	if err := json.Unmarshal(resp.Body.Bytes(), &listed); err != nil {
+		t.Fatalf("decode playlists: %v", err)
+	}
+	if listed.Playlists["favorites"].Repeat != "all" {
+		t.Fatalf("listed playlists = %+v", listed.Playlists)
+	}
+
+	resp = controlAPIRequest(t, handler, http.MethodPost, "/api/v1/groups", `{"id":"music","source":{"uri":"seed.mp3"}}`, nil)
+	if resp.Code != http.StatusCreated {
+		t.Fatalf("create group status = %d, body %s", resp.Code, resp.Body.String())
+	}
+
+	resp = controlAPIRequest(t, handler, http.MethodPost, "/api/v1/groups/music/queue", `{"command":"append","tracks":[{"uri":"one.mp3"},{"uri":"two.mp3"}]}`, map[string]string{"If-Match": `"2"`, "Idempotency-Key": "queue-append-1"})
+	if resp.Code != http.StatusOK {
+		t.Fatalf("append queue status = %d, body %s", resp.Code, resp.Body.String())
+	}
+	var appended MultiroomResult
+	if err := json.Unmarshal(resp.Body.Bytes(), &appended); err != nil {
+		t.Fatalf("decode append result: %v", err)
+	}
+	if appended.Event.Type != MultiroomEventQueueUpdated || appended.Snapshot.Groups["music"].Playlist.Tracks[0].URI != "one.mp3" {
+		t.Fatalf("append result = %+v", appended)
+	}
+
+	resp = controlAPIRequest(t, handler, http.MethodPost, "/api/v1/groups/music/queue", `{"command":"append","tracks":[{"uri":"one.mp3"},{"uri":"two.mp3"}]}`, map[string]string{"Idempotency-Key": "queue-append-1"})
+	if resp.Code != http.StatusOK || resp.Header().Get("ETag") != `"3"` {
+		t.Fatalf("idempotent append status/header = %d/%q body %s", resp.Code, resp.Header().Get("ETag"), resp.Body.String())
+	}
+
+	resp = controlAPIRequest(t, handler, http.MethodPost, "/api/v1/groups/music/queue", `{"command":"move","from_index":0,"to_index":1}`, map[string]string{"If-Match": `"2"`})
+	if resp.Code != http.StatusConflict {
+		t.Fatalf("stale queue status = %d, want 409, body %s", resp.Code, resp.Body.String())
+	}
+
+	resp = controlAPIRequest(t, handler, http.MethodDelete, "/api/v1/playlists/favorites", "", nil)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("delete playlist status = %d, body %s", resp.Code, resp.Body.String())
+	}
+	var deleted MultiroomResult
+	if err := json.Unmarshal(resp.Body.Bytes(), &deleted); err != nil {
+		t.Fatalf("decode deleted playlist: %v", err)
+	}
+	if deleted.Event.Type != MultiroomEventPlaylistDeleted || deleted.Snapshot.NamedPlaylists["favorites"].Tracks != nil {
+		t.Fatalf("deleted playlist result = %+v", deleted)
+	}
+}
+
+func TestControlAPI_QueueValidatesPayloadStrictly(t *testing.T) {
+	handler := newControlAPITestHandler(t, "")
+	resp := controlAPIRequest(t, handler, http.MethodPost, "/api/v1/groups", `{"id":"music","playlist":{"tracks":[{"uri":"one.mp3"}],"current_index":0}}`, nil)
+	if resp.Code != http.StatusCreated {
+		t.Fatalf("create group status = %d, body %s", resp.Code, resp.Body.String())
+	}
+	for _, body := range []string{
+		`{"command":"append","tracks":[]}`,
+		`{"command":"remove","index":1}`,
+		`{"command":"move","from_index":0}`,
+		`{"command":"clear","tracks":[{"uri":"extra.mp3"}]}`,
+		`{"command":"bogus"}`,
+	} {
+		resp := controlAPIRequest(t, handler, http.MethodPost, "/api/v1/groups/music/queue", body, nil)
+		if resp.Code != http.StatusBadRequest {
+			t.Fatalf("body %s status = %d, want 400, response %s", body, resp.Code, resp.Body.String())
+		}
 	}
 }
 

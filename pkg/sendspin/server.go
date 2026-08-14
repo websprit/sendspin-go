@@ -38,6 +38,11 @@ type ServerConfig struct {
 	MultiroomStore MultiroomStore
 	// LibraryRoots are NAS/local roots exposed through /api/v1/library/tracks.
 	LibraryRoots []string
+	// LibraryIndex persists NAS/local library metadata when non-empty.
+	LibraryIndex string
+	// SecureIdentityPath persists the opt-in encrypted transport server
+	// identity. Empty preserves the existing plaintext /sendspin path.
+	SecureIdentityPath string
 
 	// EnableMDNS enables mDNS service advertisement (default: true)
 	EnableMDNS bool
@@ -112,15 +117,23 @@ func NewServer(config ServerConfig) (*Server, error) {
 	if config.Source == nil {
 		return nil, fmt.Errorf("audio source is required")
 	}
+	serverID := uuid.New().String()
+	if config.SecureIdentityPath != "" {
+		identity, err := protocol.LoadOrCreateServerIdentity(config.SecureIdentityPath)
+		if err != nil {
+			return nil, fmt.Errorf("load secure server identity: %w", err)
+		}
+		serverID = identity.ServerID
+	}
 	if config.SupportedRoles == nil {
-		config.SupportedRoles = []string{"player", "metadata"}
+		config.SupportedRoles = []string{"player", "metadata", "controller", "artwork", "visualizer", "color"}
 	}
 
 	mux := http.NewServeMux()
 
 	s := &Server{
 		config:   config,
-		serverID: uuid.New().String(),
+		serverID: serverID,
 		mux:      mux,
 		upgrader: websocket.Upgrader{
 			CheckOrigin: func(r *http.Request) bool {
@@ -138,7 +151,7 @@ func NewServer(config ServerConfig) (*Server, error) {
 	state := NewMultiroomCoordinator(MultiroomConfig{
 		DefaultGroupID: s.serverID, DefaultGroupName: "Default",
 	}).(*multiroomCoordinator)
-	state.groups[s.serverID] = multiroomGroupState{ID: s.serverID, Name: "Default", Source: config.SourceSpec, PlaybackState: "playing", Members: make(map[string]struct{})}
+	state.groups[s.serverID] = multiroomGroupState{ID: s.serverID, Name: "Default", Source: config.SourceSpec, PlaybackState: "playing", Members: make(map[string]struct{}), DSP: DSPSpec{}}
 	if config.MultiroomStore != nil {
 		stored, err := config.MultiroomStore.Load(context.Background())
 		if err != nil {
@@ -184,6 +197,7 @@ func NewServer(config ServerConfig) (*Server, error) {
 			}
 		}
 		runtime := newGroupRuntime(id, groupSpec.Name, groupSpec.Source, source, s.getClockMicros, s.controllerConfig(id, groupSpec.Playlist))
+		runtime.setDSP(groupSpec.DSP)
 		runtime.group.SetPlaybackState(groupSpec.PlaybackState)
 		s.runtimes[id] = runtime
 	}
@@ -254,7 +268,7 @@ func (s *Server) Start() error {
 	}
 
 	s.mux.HandleFunc("/sendspin", s.handleWebSocket)
-	registerControlAPI(s.mux, s.multiroom, s.config.ControlToken, NewLibrary(s.config.LibraryRoots))
+	registerControlAPI(s.mux, s.multiroom, s.config.ControlToken, NewLibraryWithIndex(s.config.LibraryRoots, s.config.LibraryIndex))
 	s.mux.Handle("/", NewServerUIHandler())
 
 	s.wg.Add(1)
@@ -447,16 +461,18 @@ func (s *Server) handleConnection(conn *websocket.Conn) (retry bool) {
 	log.Printf("Client hello: %s (ID: %s, Roles: %v)", hello.Name, hello.ClientID, hello.SupportedRoles)
 
 	c := &ServerClient{
-		id:           hello.ClientID,
-		name:         hello.Name,
-		conn:         conn,
-		roles:        hello.SupportedRoles,
-		capabilities: hello.PlayerV1Support,
-		state:        "synchronized",
-		volume:       100,
-		muted:        false,
-		sendChan:     make(chan interface{}, 100),
-		done:         make(chan struct{}),
+		id:                hello.ClientID,
+		name:              hello.Name,
+		conn:              conn,
+		roles:             hello.SupportedRoles,
+		capabilities:      hello.PlayerV1Support,
+		artworkChannels:   artworkChannelsFromHello(hello),
+		visualizerSupport: visualizerSupportFromHello(hello),
+		state:             "synchronized",
+		volume:            100,
+		muted:             false,
+		sendChan:          make(chan interface{}, 100),
+		done:              make(chan struct{}),
 	}
 
 	s.clientsMu.Lock()

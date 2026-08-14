@@ -167,6 +167,39 @@ func TestClientStateMarshaling(t *testing.T) {
 	}
 }
 
+func TestPlayerStateStaticDelayAndSupportedCommandsRoundTrip(t *testing.T) {
+	msg := ClientStateMessage{
+		Player: &PlayerState{
+			State:             "synchronized",
+			Volume:            80,
+			Muted:             false,
+			StaticDelayMS:     intPointer(250),
+			SupportedCommands: []string{"volume", "mute", "set_static_delay"},
+		},
+	}
+
+	data, err := json.Marshal(msg)
+	if err != nil {
+		t.Fatalf("marshal client state: %v", err)
+	}
+	for _, want := range []string{`"static_delay_ms":250`, `"supported_commands":["volume","mute","set_static_delay"]`} {
+		if !strings.Contains(string(data), want) {
+			t.Fatalf("client state JSON = %s, missing %s", data, want)
+		}
+	}
+
+	var decoded ClientStateMessage
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatalf("unmarshal client state: %v", err)
+	}
+	if decoded.Player == nil || decoded.Player.StaticDelayMS == nil || *decoded.Player.StaticDelayMS != 250 {
+		t.Fatalf("decoded static_delay_ms = %+v, want 250", decoded.Player)
+	}
+	if got := strings.Join(decoded.Player.SupportedCommands, ","); got != "volume,mute,set_static_delay" {
+		t.Fatalf("decoded supported_commands = %q", got)
+	}
+}
+
 func TestPlayerCommandMarshaling(t *testing.T) {
 	msg := Message{
 		Type: "server/command",
@@ -203,6 +236,8 @@ func TestPlayerCommandMarshaling(t *testing.T) {
 		t.Fatalf("mute command JSON = %s, want explicit false", data)
 	}
 }
+
+func intPointer(value int) *int { return &value }
 
 func TestServerHelloMarshaling(t *testing.T) {
 	hello := ServerHello{
@@ -288,6 +323,51 @@ func TestStreamStart_PlayerOnlyUnchanged(t *testing.T) {
 	}
 	// Artwork field must be omitted entirely when nil.
 	want := `{"player":{"codec":"pcm","sample_rate":48000,"channels":2,"bit_depth":24}}`
+	if string(data) != want {
+		t.Errorf("marshal output = %s, want %s", data, want)
+	}
+}
+
+func TestStreamStartVisualizer_WireShape(t *testing.T) {
+	msg := StreamStart{
+		Visualizer: &StreamStartVisualizer{
+			Types:   []string{"loudness", "f_peak", "spectrum"},
+			RateMax: 30,
+			Spectrum: &VisualizerSpectrumSupport{
+				NDispBins: 16,
+				Scale:     "log",
+				FMin:      20,
+				FMax:      20000,
+			},
+		},
+	}
+	data, err := json.Marshal(msg)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	want := `{"visualizer":{"types":["loudness","f_peak","spectrum"],"rate_max":30,"spectrum":{"n_disp_bins":16,"scale":"log","f_min":20,"f_max":20000}}}`
+	if string(data) != want {
+		t.Errorf("marshal output = %s, want %s", data, want)
+	}
+}
+
+func TestServerStateColor_WireShape(t *testing.T) {
+	msg := ServerStateMessage{
+		Color: &ColorState{
+			Timestamp:       123,
+			BackgroundDark:  []int{0, 0, 0},
+			BackgroundLight: []int{255, 255, 255},
+			Primary:         []int{34, 102, 204},
+			Accent:          []int{221, 153, 51},
+			OnDark:          []int{255, 255, 255},
+			OnLight:         []int{0, 0, 0},
+		},
+	}
+	data, err := json.Marshal(msg)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	want := `{"color":{"timestamp":123,"background_dark":[0,0,0],"background_light":[255,255,255],"primary":[34,102,204],"accent":[221,153,51],"on_dark":[255,255,255],"on_light":[0,0,0]}}`
 	if string(data) != want {
 		t.Errorf("marshal output = %s, want %s", data, want)
 	}

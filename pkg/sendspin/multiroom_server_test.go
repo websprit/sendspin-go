@@ -307,6 +307,8 @@ func TestServerMultiroomRelativeSeekIdempotentReplayDoesNotMoveAgain(t *testing.
 
 func int64Pointer(value int64) *int64 { return &value }
 
+func intPointer(value int) *int { return &value }
+
 func TestNewServerRestoresPersistedGroupsAndAssignments(t *testing.T) {
 	store := NewJSONMultiroomStore(filepath.Join(t.TempDir(), "multiroom.json"))
 	persisted := MultiroomSnapshot{
@@ -358,6 +360,83 @@ func TestNewServerRestoresPersistedGroupsAndAssignments(t *testing.T) {
 	}
 	if snapshot.Revision != 7 || snapshot.Speakers["speaker-a"].GroupID != "kitchen" || snapshot.Groups["kitchen"].PlaybackState != "paused" {
 		t.Fatalf("restored snapshot = %+v", snapshot)
+	}
+}
+
+func TestServerMultiroomSpeakerSnapshotIncludesCalibrationFields(t *testing.T) {
+	server, err := NewServer(ServerConfig{Source: &runtimeTestSource{rate: 48000, channels: 2}})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer server.defaultRuntime.Close()
+
+	client := newRuntimeTestClient("speaker-a")
+	client.capabilities.BufferCapacity = 2_000_000
+	client.capabilities.SupportedCommands = []string{"volume", "mute", "set_static_delay"}
+	client.staticDelayMS = 125
+	server.multiroom.connectClient(client)
+
+	snapshot, err := server.Multiroom().Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("Snapshot after connect: %v", err)
+	}
+	speaker := snapshot.Speakers["speaker-a"]
+	if speaker.StaticDelayMS != 125 || speaker.BufferCapacityBytes != 2_000_000 {
+		t.Fatalf("speaker snapshot after connect = %+v, want calibration fields", speaker)
+	}
+	if got := strings.Join(speaker.SupportedCommands, ","); got != "volume,mute,set_static_delay" {
+		t.Fatalf("speaker supported commands after connect = %q", got)
+	}
+
+	client.mu.Lock()
+	client.staticDelayMS = 375
+	client.supportedCommands = []string{"set_static_delay"}
+	client.mu.Unlock()
+	server.multiroom.clientStateChanged(client)
+
+	snapshot, err = server.Multiroom().Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("Snapshot after state change: %v", err)
+	}
+	speaker = snapshot.Speakers["speaker-a"]
+	if speaker.StaticDelayMS != 375 {
+		t.Fatalf("speaker static delay after state change = %+v, want 375", speaker)
+	}
+	if got := strings.Join(speaker.SupportedCommands, ","); got != "set_static_delay" {
+		t.Fatalf("speaker supported commands after state change = %q", got)
+	}
+}
+
+func TestServerClientStateUpdatesSpeakerCalibrationFields(t *testing.T) {
+	server, err := NewServer(ServerConfig{Source: &runtimeTestSource{rate: 48000, channels: 2}})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer server.defaultRuntime.Close()
+
+	client := newRuntimeTestClient("speaker-a")
+	server.multiroom.connectClient(client)
+
+	server.handleClientState(client, protocol.ClientStateMessage{
+		Player: &protocol.PlayerState{
+			State:             "synchronized",
+			Volume:            81,
+			Muted:             true,
+			StaticDelayMS:     intPointer(415),
+			SupportedCommands: []string{"set_static_delay"},
+		},
+	})
+
+	snapshot, err := server.Multiroom().Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	speaker := snapshot.Speakers["speaker-a"]
+	if speaker.StaticDelayMS != 415 || speaker.Volume != 81 || !speaker.Muted {
+		t.Fatalf("speaker snapshot after client/state = %+v, want reported state", speaker)
+	}
+	if got := strings.Join(speaker.SupportedCommands, ","); got != "set_static_delay" {
+		t.Fatalf("speaker supported_commands after client/state = %q", got)
 	}
 }
 
@@ -468,6 +547,88 @@ func TestServerMultiroomPlaylistNextReplacesSourceForAllMembers(t *testing.T) {
 	}
 	if created.Snapshot.Groups["music"].Playlist.CurrentIndex != 0 {
 		t.Fatalf("created playlist changed unexpectedly: %+v", created.Snapshot.Groups["music"])
+	}
+}
+
+func TestServerMultiroomManualNextSuppressesImmediateCrossfade(t *testing.T) {
+	defaultSource := &runtimeTestSource{rate: 1000, channels: 1}
+	opened := make(map[string][]*seekableRuntimeTestSource)
+	server, err := NewServer(ServerConfig{
+		Source: defaultSource,
+		SourceFactory: func(_ context.Context, spec SourceSpec) (AudioSource, error) {
+			value := int32(0x100)
+			if spec.URI == "two.mp3" {
+				value = 0x200
+			}
+			if spec.URI == "three.mp3" {
+				value = 0x300
+			}
+			source := &seekableRuntimeTestSource{
+				runtimeTestSource: runtimeTestSource{value: value, rate: 1000, channels: 1},
+				durationMS:        100,
+			}
+			if spec.URI == "two.mp3" && len(opened["two.mp3"]) > 0 {
+				source.positionMS = 90
+			}
+			opened[spec.URI] = append(opened[spec.URI], source)
+			return source, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer func() {
+		for _, runtime := range server.runtimes {
+			_ = runtime.Close()
+		}
+	}()
+
+	_, err = server.Multiroom().Apply(context.Background(), MultiroomCommand{
+		Type: MultiroomCommandCreateGroup,
+		Group: MultiroomGroupSpec{ID: "music", Playlist: &PlaylistSpec{
+			Tracks: []SourceSpec{{URI: "one.mp3"}, {URI: "two.mp3"}, {URI: "three.mp3"}}, Repeat: "all",
+		}, DSP: &DSPSpec{CrossfadeMS: 20}},
+	})
+	if err != nil {
+		t.Fatalf("create playlist: %v", err)
+	}
+
+	client := newRuntimeTestClient("speaker-a")
+	client.capabilities.SupportedFormats[0].SampleRate = 1000
+	client.capabilities.SupportedFormats[0].Channels = 1
+	server.clients[client.ID()] = client
+	runtime := server.multiroom.connectClient(client)
+	client.setGroupID(runtime.group.ID())
+	runtime.group.addClient(client)
+	waitForRuntimeCodec(t, client)
+	_, err = server.Multiroom().Apply(context.Background(), MultiroomCommand{
+		Type: MultiroomCommandReplaceMembers, GroupID: "music", Members: []string{client.ID()},
+	})
+	if err != nil {
+		t.Fatalf("assign member: %v", err)
+	}
+	waitForRuntimeCodec(t, client)
+
+	_, err = server.Multiroom().Apply(context.Background(), MultiroomCommand{
+		Type: MultiroomCommandControlPlayback, GroupID: "music", Control: PlaybackControlNext,
+	})
+	if err != nil {
+		t.Fatalf("manual next: %v", err)
+	}
+	waitForRuntimeCodec(t, client)
+	if len(opened["three.mp3"]) == 0 {
+		t.Fatal("manual next did not preload the following track")
+	}
+	preloadedThree := opened["three.mp3"][0]
+
+	server.runtimes["music"].streamAt(1000, false)
+
+	raw := (<-client.sendChan).([]byte)
+	if got := decodeRuntimeTestSample(raw); got != 0x200 {
+		t.Fatalf("sample after manual next = %#x, want current-only %#x", got, 0x200)
+	}
+	if preloadedThree.PositionMS() != 0 {
+		t.Fatalf("manual next immediately consumed following preload via crossfade: %dms", preloadedThree.PositionMS())
 	}
 }
 

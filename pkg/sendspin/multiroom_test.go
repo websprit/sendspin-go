@@ -5,6 +5,7 @@ package sendspin
 import (
 	"context"
 	"errors"
+	"math"
 	"reflect"
 	"testing"
 	"time"
@@ -80,6 +81,31 @@ func TestMultiroomCoordinator_CreateUpdateDeleteGroup(t *testing.T) {
 	}
 	if _, ok := snap.Groups["default"]; !ok {
 		t.Fatal("default group must remain present")
+	}
+}
+
+func TestMultiroomCoordinator_DSPValidationRejectsNonFiniteDirectAPI(t *testing.T) {
+	c := NewMultiroomCoordinator(MultiroomConfig{DefaultGroupID: "default"})
+	_, err := c.Apply(context.Background(), MultiroomCommand{
+		Type:    MultiroomCommandUpdateGroup,
+		GroupID: "default",
+		Group: MultiroomGroupSpec{DSP: &DSPSpec{
+			GainDB: math.NaN(),
+		}},
+	})
+	if !errors.Is(err, ErrMultiroomInvalidCommand) {
+		t.Fatalf("NaN gain error = %v, want ErrMultiroomInvalidCommand", err)
+	}
+
+	_, err = c.Apply(context.Background(), MultiroomCommand{
+		Type:    MultiroomCommandUpdateGroup,
+		GroupID: "default",
+		Group: MultiroomGroupSpec{DSP: &DSPSpec{
+			EQ: EQSpec{HighDB: math.Inf(1)},
+		}},
+	})
+	if !errors.Is(err, ErrMultiroomInvalidCommand) {
+		t.Fatalf("Inf EQ error = %v, want ErrMultiroomInvalidCommand", err)
 	}
 }
 
@@ -190,6 +216,162 @@ func TestMultiroomCoordinator_ShufflePersistsPermutationAndMovesBothDirections(t
 	}
 	if previous.Snapshot.Groups["music"].Playlist.CurrentIndex != first {
 		t.Fatalf("shuffle previous index = %d, want %d", previous.Snapshot.Groups["music"].Playlist.CurrentIndex, first)
+	}
+}
+
+func TestMultiroomCoordinator_NamedPlaylistsAndQueueCommands(t *testing.T) {
+	ctx := context.Background()
+	c := NewMultiroomCoordinator(MultiroomConfig{DefaultGroupID: "default"})
+
+	saved, err := c.Apply(ctx, MultiroomCommand{
+		Type:         MultiroomCommandSavePlaylist,
+		PlaylistName: "favorites",
+		Playlist:     &PlaylistSpec{Tracks: []SourceSpec{{URI: "one.mp3"}, {URI: "two.mp3"}}, CurrentIndex: 1, Repeat: "all"},
+	})
+	if err != nil {
+		t.Fatalf("save playlist: %v", err)
+	}
+	if saved.Event.Type != MultiroomEventPlaylistSaved || saved.Snapshot.NamedPlaylists["favorites"].Tracks[1].URI != "two.mp3" {
+		t.Fatalf("saved result = %+v", saved)
+	}
+
+	_, err = c.Apply(ctx, MultiroomCommand{
+		Type:  MultiroomCommandCreateGroup,
+		Group: MultiroomGroupSpec{ID: "music", Source: SourceSpec{Kind: "test-tone", URI: "tone://keep"}},
+	})
+	if err != nil {
+		t.Fatalf("create group: %v", err)
+	}
+	appended, err := c.Apply(ctx, MultiroomCommand{
+		Type:    MultiroomCommandQueue,
+		GroupID: "music",
+		Queue: MultiroomQueueCommand{
+			Command: MultiroomQueueAppend,
+			Tracks:  []SourceSpec{{URI: "one.mp3"}, {URI: "two.mp3"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("append queue: %v", err)
+	}
+	group := appended.Snapshot.Groups["music"]
+	if appended.Event.Type != MultiroomEventQueueUpdated || group.Source.URI != "one.mp3" || group.Playlist == nil || len(group.Playlist.Tracks) != 2 || group.Playlist.CurrentIndex != 0 {
+		t.Fatalf("appended group = %+v", group)
+	}
+
+	next, err := c.Apply(ctx, MultiroomCommand{
+		Type:    MultiroomCommandQueue,
+		GroupID: "music",
+		Queue:   MultiroomQueueCommand{Command: MultiroomQueuePlayNext, Tracks: []SourceSpec{{URI: "next.mp3"}}},
+	})
+	if err != nil {
+		t.Fatalf("play next: %v", err)
+	}
+	group = next.Snapshot.Groups["music"]
+	if got, want := group.Playlist.Tracks[1].URI, "next.mp3"; got != want || group.Playlist.CurrentIndex != 0 || group.Source.URI != "one.mp3" {
+		t.Fatalf("play-next group = %+v", group)
+	}
+
+	moved, err := c.Apply(ctx, MultiroomCommand{
+		Type:    MultiroomCommandQueue,
+		GroupID: "music",
+		Queue:   MultiroomQueueCommand{Command: MultiroomQueueMove, FromIndex: intPtr(0), ToIndex: intPtr(2)},
+	})
+	if err != nil {
+		t.Fatalf("move queue: %v", err)
+	}
+	group = moved.Snapshot.Groups["music"]
+	if group.Playlist.CurrentIndex != 2 || group.Source.URI != "one.mp3" {
+		t.Fatalf("move did not preserve current track identity: %+v", group)
+	}
+
+	removed, err := c.Apply(ctx, MultiroomCommand{
+		Type:    MultiroomCommandQueue,
+		GroupID: "music",
+		Queue:   MultiroomQueueCommand{Command: MultiroomQueueRemove, Index: intPtr(2)},
+	})
+	if err != nil {
+		t.Fatalf("remove current: %v", err)
+	}
+	group = removed.Snapshot.Groups["music"]
+	if group.Playlist.CurrentIndex != 1 || group.Source.URI != "two.mp3" || group.PositionMS != 0 {
+		t.Fatalf("remove current chose wrong successor: %+v", group)
+	}
+
+	cleared, err := c.Apply(ctx, MultiroomCommand{
+		Type:    MultiroomCommandQueue,
+		GroupID: "music",
+		Queue:   MultiroomQueueCommand{Command: MultiroomQueueClear},
+	})
+	if err != nil {
+		t.Fatalf("clear queue: %v", err)
+	}
+	group = cleared.Snapshot.Groups["music"]
+	if group.Playlist != nil || group.PlaybackState != "stopped" || group.PositionMS != 0 || group.Source.URI == "" {
+		t.Fatalf("clear did not preserve source while stopping queue: %+v", group)
+	}
+}
+
+func TestMultiroomCoordinator_QueueRejectsInvalidCommandsAtomically(t *testing.T) {
+	ctx := context.Background()
+	c := NewMultiroomCoordinator(MultiroomConfig{DefaultGroupID: "default"})
+	_, err := c.Apply(ctx, MultiroomCommand{
+		Type:  MultiroomCommandCreateGroup,
+		Group: MultiroomGroupSpec{ID: "music", Playlist: &PlaylistSpec{Tracks: []SourceSpec{{URI: "one.mp3"}}, CurrentIndex: 0}},
+	})
+	if err != nil {
+		t.Fatalf("create group: %v", err)
+	}
+
+	cases := []MultiroomQueueCommand{
+		{Command: MultiroomQueueAppend},
+		{Command: MultiroomQueuePlayNext, Tracks: []SourceSpec{{}}},
+		{Command: MultiroomQueueRemove, Index: intPtr(2)},
+		{Command: MultiroomQueueMove, FromIndex: intPtr(0), ToIndex: intPtr(2)},
+		{Command: "shuffle_the_queue"},
+	}
+	for _, queue := range cases {
+		_, err := c.Apply(ctx, MultiroomCommand{Type: MultiroomCommandQueue, GroupID: "music", Queue: queue})
+		if !errors.Is(err, ErrMultiroomInvalidCommand) {
+			t.Fatalf("queue %+v error = %v, want ErrMultiroomInvalidCommand", queue, err)
+		}
+	}
+	snap, err := c.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	if snap.Revision != 1 || snap.Groups["music"].Playlist.Tracks[0].URI != "one.mp3" {
+		t.Fatalf("invalid queue mutated snapshot = %+v", snap)
+	}
+}
+
+func TestMultiroomCoordinator_QueueMovePreservesDuplicateCurrentEntry(t *testing.T) {
+	ctx := context.Background()
+	c := NewMultiroomCoordinator(MultiroomConfig{DefaultGroupID: "default"})
+	_, err := c.Apply(ctx, MultiroomCommand{
+		Type: MultiroomCommandCreateGroup,
+		Group: MultiroomGroupSpec{
+			ID: "music",
+			Playlist: &PlaylistSpec{
+				Tracks:       []SourceSpec{{URI: "duplicate.mp3"}, {URI: "middle.mp3"}, {URI: "duplicate.mp3"}},
+				CurrentIndex: 2,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("create group: %v", err)
+	}
+
+	result, err := c.Apply(ctx, MultiroomCommand{
+		Type:    MultiroomCommandQueue,
+		GroupID: "music",
+		Queue:   MultiroomQueueCommand{Command: MultiroomQueueMove, FromIndex: intPtr(0), ToIndex: intPtr(1)},
+	})
+	if err != nil {
+		t.Fatalf("move duplicate queue entry: %v", err)
+	}
+	group := result.Snapshot.Groups["music"]
+	if group.Playlist.CurrentIndex != 2 || group.Source.URI != "duplicate.mp3" {
+		t.Fatalf("current duplicate changed after move: %+v", group)
 	}
 }
 
@@ -445,5 +627,9 @@ func receiveMultiroomEvent(t *testing.T, events <-chan MultiroomEvent) Multiroom
 }
 
 func uint64Ptr(v uint64) *uint64 {
+	return &v
+}
+
+func intPtr(v int) *int {
 	return &v
 }

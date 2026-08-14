@@ -32,6 +32,8 @@ var (
 	configPath      = flag.String("config", "", "Path to server.yaml config file. Default search: $SENDSPIN_SERVER_CONFIG, ~/.config/sendspin/server.yaml, /etc/sendspin/server.yaml.")
 	controlToken    = flag.String("control-token", "", "Bearer token required by /api/v1 (empty allows trusted-LAN access)")
 	multiroomState  = flag.String("multiroom-state", "", "Path to persistent multiroom JSON state (empty is memory-only)")
+	libraryIndex    = flag.String("library-index", "", "Path to persistent library JSON index (empty is memory-only)")
+	secureIdentity  = flag.String("secure-identity-path", "", "Path to persistent Curve25519 server identity for future encrypted transport")
 	libraryRoots    = sendspin.NewLibraryRootsFlag(nil)
 )
 
@@ -118,9 +120,11 @@ func main() {
 			}
 			return server.NewAudioSource(spec.URI)
 		},
-		ControlToken:   *controlToken,
-		MultiroomStore: multiroomStore(*multiroomState),
-		LibraryRoots:   libraryRoots.Values(),
+		ControlToken:       *controlToken,
+		MultiroomStore:     multiroomStore(*multiroomState),
+		LibraryRoots:       libraryRoots.Values(),
+		LibraryIndex:       *libraryIndex,
+		SecureIdentityPath: *secureIdentity,
 	})
 	if err != nil {
 		log.Fatalf("Failed to create server: %v", err)

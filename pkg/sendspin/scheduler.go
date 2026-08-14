@@ -82,8 +82,23 @@ func NewScheduler(clockSync *sync.ClockSync, bufferMs int, staticDelayMs int) *S
 	}
 }
 
+func (s *Scheduler) SetStaticDelay(staticDelayMs int) {
+	if staticDelayMs < 0 {
+		staticDelayMs = 0
+	}
+	if staticDelayMs > maxStaticDelayMs {
+		staticDelayMs = maxStaticDelayMs
+	}
+	s.bufferMu.Lock()
+	defer s.bufferMu.Unlock()
+	s.staticDelay = time.Duration(staticDelayMs) * time.Millisecond
+}
+
 func (s *Scheduler) Schedule(buf audio.Buffer) {
-	buf.PlayAt = s.clockSync.ServerToLocalTime(buf.Timestamp).Add(s.staticDelay)
+	s.bufferMu.Lock()
+	staticDelay := s.staticDelay
+	s.bufferMu.Unlock()
+	buf.PlayAt = s.clockSync.ServerToLocalTime(buf.Timestamp).Add(staticDelay)
 
 	received := s.received.Add(1) - 1
 

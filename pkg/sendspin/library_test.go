@@ -19,6 +19,7 @@ func TestLoadServerConfig_LibraryRoots(t *testing.T) {
 	body := `library_roots:
   - "/nas/music"
   - "/usb/flac"
+library_index: "/var/lib/sendspin/library-index.json"
 `
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatalf("seed: %v", err)
@@ -31,9 +32,13 @@ func TestLoadServerConfig_LibraryRoots(t *testing.T) {
 	if got, want := strings.Join(cfg.LibraryRoots, ","), "/nas/music,/usb/flac"; got != want {
 		t.Fatalf("library roots = %q, want %q", got, want)
 	}
+	if cfg.LibraryIndex != "/var/lib/sendspin/library-index.json" {
+		t.Fatalf("library index = %q", cfg.LibraryIndex)
+	}
 
 	fs := flag.NewFlagSet("server", flag.ContinueOnError)
 	roots := NewLibraryRootsFlag(nil)
+	libraryIndex := fs.String("library-index", "", "library index")
 	fs.Var(&roots, "library-root", "library root")
 	if err := fs.Parse(nil); err != nil {
 		t.Fatalf("parse: %v", err)
@@ -43,6 +48,9 @@ func TestLoadServerConfig_LibraryRoots(t *testing.T) {
 	}
 	if got, want := strings.Join(roots.Values(), ","), "/nas/music,/usb/flac"; got != want {
 		t.Fatalf("flag roots = %q, want %q", got, want)
+	}
+	if *libraryIndex != "/var/lib/sendspin/library-index.json" {
+		t.Fatalf("flag library index = %q", *libraryIndex)
 	}
 }
 
@@ -96,6 +104,54 @@ func TestLibraryScanTracksFindsMediaAndRejectsSymlinkEscape(t *testing.T) {
 	}
 }
 
+func TestLibraryScanAndControlAPIIncludeWAVButNotUnsupportedLocalFormats(t *testing.T) {
+	root := t.TempDir()
+	writeLibraryWAV(t, filepath.Join(root, "Tape", "Room Tone.wav"), 44100, 2, 16, []int32{0, 0, 1, -1})
+	mustWriteFile(t, filepath.Join(root, "Tape", "skip.aac"))
+	mustWriteFile(t, filepath.Join(root, "Tape", "skip.m4a"))
+	mustWriteFile(t, filepath.Join(root, "Tape", "skip.ogg"))
+
+	library := NewLibrary([]string{root})
+	tracks, err := library.Tracks("")
+	if err != nil {
+		t.Fatalf("tracks: %v", err)
+	}
+	if len(tracks) != 1 {
+		t.Fatalf("tracks = %+v, want only wav", tracks)
+	}
+	if tracks[0].RelativePath != "Tape/Room Tone.wav" || tracks[0].Title != "Room Tone" {
+		t.Fatalf("wav fallback track = %+v", tracks[0])
+	}
+
+	mux := http.NewServeMux()
+	registerControlAPI(mux, NewMultiroomCoordinator(MultiroomConfig{DefaultGroupID: "default"}), "secret", library)
+	resp := controlAPIRequest(t, mux, http.MethodGet, "/api/v1/library/tracks?query=room", "", map[string]string{"Authorization": "Bearer secret"})
+	if resp.Code != http.StatusOK {
+		t.Fatalf("status = %d, body %s", resp.Code, resp.Body.String())
+	}
+	var body LibraryListResult
+	if err := json.Unmarshal(resp.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if body.Total != 1 || len(body.Tracks) != 1 || body.Tracks[0].URI == "" || body.Tracks[0].Title != "Room Tone" {
+		t.Fatalf("api body = %+v", body)
+	}
+}
+
+func TestLibraryTracksCompatibilityReturnsAllMatches(t *testing.T) {
+	root := t.TempDir()
+	for i := 0; i < 505; i++ {
+		mustWriteFile(t, filepath.Join(root, "song-"+string(rune('a'+i%26))+"-"+strings.Repeat("x", i/26)+".mp3"))
+	}
+	tracks, err := NewLibrary([]string{root}).Tracks("")
+	if err != nil {
+		t.Fatalf("tracks: %v", err)
+	}
+	if len(tracks) != 505 {
+		t.Fatalf("tracks = %d, want all 505 legacy results", len(tracks))
+	}
+}
+
 func TestControlAPI_LibraryTracksUsesBearerAuthAndSearch(t *testing.T) {
 	root := t.TempDir()
 	mustWriteFile(t, filepath.Join(root, "Alice", "Quiet Song.mp3"))
@@ -113,12 +169,80 @@ func TestControlAPI_LibraryTracksUsesBearerAuthAndSearch(t *testing.T) {
 	}
 	var body struct {
 		Tracks []LibraryTrack `json:"tracks"`
+		Total  int            `json:"total"`
+		Offset int            `json:"offset"`
+		Limit  int            `json:"limit"`
 	}
 	if err := json.Unmarshal(resp.Body.Bytes(), &body); err != nil {
 		t.Fatalf("decode tracks: %v", err)
 	}
 	if len(body.Tracks) != 1 || body.Tracks[0].RelativePath != "Alice/Quiet Song.mp3" {
 		t.Fatalf("tracks = %+v", body.Tracks)
+	}
+	if body.Total != 1 || body.Offset != 0 || body.Limit != 100 {
+		t.Fatalf("pagination = total %d offset %d limit %d", body.Total, body.Offset, body.Limit)
+	}
+}
+
+func TestControlAPI_LibraryTracksSupportsFiltersPaginationAndFacets(t *testing.T) {
+	root := t.TempDir()
+	writeTaggedMP3(t, filepath.Join(root, "a.mp3"), map[string]string{"TIT2": "Alpha", "TPE1": "Alice", "TALB": "Blue"}, "", nil)
+	writeTaggedMP3(t, filepath.Join(root, "b.mp3"), map[string]string{"TIT2": "Beta", "TPE1": "Bob", "TALB": "Blue"}, "", nil)
+	writeTaggedMP3(t, filepath.Join(root, "c.mp3"), map[string]string{"TIT2": "Gamma", "TPE1": "Alice", "TALB": "Green"}, "", nil)
+	mux := http.NewServeMux()
+	registerControlAPI(mux, NewMultiroomCoordinator(MultiroomConfig{DefaultGroupID: "default"}), "secret", NewLibrary([]string{root}))
+
+	resp := controlAPIRequest(t, mux, http.MethodGet, "/api/v1/library/tracks?query=a&artist=Alice&offset=1&limit=1", "", map[string]string{"Authorization": "Bearer secret"})
+	if resp.Code != http.StatusOK {
+		t.Fatalf("status = %d, body %s", resp.Code, resp.Body.String())
+	}
+	var body LibraryListResult
+	if err := json.Unmarshal(resp.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if body.Total != 2 || body.Offset != 1 || body.Limit != 1 || len(body.Tracks) != 1 || body.Tracks[0].Title != "Gamma" {
+		t.Fatalf("body = %+v", body)
+	}
+	if got, want := strings.Join(body.Artists, ","), "Alice,Bob"; got != want {
+		t.Fatalf("artists = %q, want %q", got, want)
+	}
+	if got, want := strings.Join(body.Albums, ","), "Blue,Green"; got != want {
+		t.Fatalf("albums = %q, want %q", got, want)
+	}
+
+	resp = controlAPIRequest(t, mux, http.MethodGet, "/api/v1/library/tracks?offset=-1", "", map[string]string{"Authorization": "Bearer secret"})
+	if resp.Code != http.StatusBadRequest {
+		t.Fatalf("bad offset status = %d, want 400", resp.Code)
+	}
+	if !strings.Contains(resp.Body.String(), `"code":"bad_request"`) {
+		t.Fatalf("bad offset body = %s", resp.Body.String())
+	}
+}
+
+func TestControlAPI_LibraryRefreshRequiresAuthJSONAndReturnsStats(t *testing.T) {
+	root := t.TempDir()
+	mustWriteFile(t, filepath.Join(root, "one.mp3"))
+	mux := http.NewServeMux()
+	registerControlAPI(mux, NewMultiroomCoordinator(MultiroomConfig{DefaultGroupID: "default"}), "secret", NewLibrary([]string{root}))
+
+	resp := controlAPIRequest(t, mux, http.MethodPost, "/api/v1/library/refresh", "{}", nil)
+	if resp.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthorized status = %d, want 401", resp.Code)
+	}
+	resp = controlAPIRequest(t, mux, http.MethodPost, "/api/v1/library/refresh", "", map[string]string{"Authorization": "Bearer secret"})
+	if resp.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("missing json status = %d, want 415", resp.Code)
+	}
+	resp = controlAPIRequest(t, mux, http.MethodPost, "/api/v1/library/refresh", "{}", map[string]string{"Authorization": "Bearer secret"})
+	if resp.Code != http.StatusOK {
+		t.Fatalf("refresh status = %d, body %s", resp.Code, resp.Body.String())
+	}
+	var stats LibraryRefreshStats
+	if err := json.Unmarshal(resp.Body.Bytes(), &stats); err != nil {
+		t.Fatalf("decode stats: %v", err)
+	}
+	if stats.Total != 1 || stats.Indexed != 1 || stats.Reused != 0 || stats.Removed != 0 {
+		t.Fatalf("stats = %+v", stats)
 	}
 }
 
@@ -214,6 +338,130 @@ func TestLibraryTracksUsesSidecarCoverWhenNoEmbeddedArtwork(t *testing.T) {
 	}
 }
 
+func TestLibraryListTracksReusesUnchangedMetadataAndPersistsIndex(t *testing.T) {
+	root := t.TempDir()
+	indexPath := filepath.Join(t.TempDir(), "library-index.json")
+	trackPath := filepath.Join(root, "one.mp3")
+	writeTaggedMP3(t, trackPath, map[string]string{
+		"TIT2": "Original Title",
+		"TPE1": "Artist",
+		"TALB": "Album",
+	}, "", nil)
+
+	library := NewLibraryWithIndex([]string{root}, indexPath)
+	first, err := library.ListTracks(LibraryQuery{})
+	if err != nil {
+		t.Fatalf("first list: %v", err)
+	}
+	if first.Total != 1 || first.Tracks[0].Title != "Original Title" || first.Indexed != 1 || first.Reused != 0 {
+		t.Fatalf("first result = %+v", first)
+	}
+	info, err := os.Stat(trackPath)
+	if err != nil {
+		t.Fatalf("stat track: %v", err)
+	}
+	if _, err := os.Stat(indexPath); err != nil {
+		t.Fatalf("index was not persisted: %v", err)
+	}
+
+	writeTaggedMP3(t, trackPath, map[string]string{
+		"TIT2": "Retagged But Same Stat",
+		"TPE1": "Artist",
+		"TALB": "Album",
+	}, "", nil)
+	if err := os.Truncate(trackPath, info.Size()); err != nil {
+		t.Fatalf("truncate: %v", err)
+	}
+	if err := os.Chtimes(trackPath, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatalf("chtimes: %v", err)
+	}
+	second, err := library.ListTracks(LibraryQuery{})
+	if err != nil {
+		t.Fatalf("second list: %v", err)
+	}
+	if second.Indexed != 0 || second.Reused != 1 || second.Tracks[0].Title != "Original Title" {
+		t.Fatalf("second result = %+v, want reused cached metadata", second)
+	}
+
+	restarted := NewLibraryWithIndex([]string{root}, indexPath)
+	afterRestart, err := restarted.ListTracks(LibraryQuery{})
+	if err != nil {
+		t.Fatalf("restart list: %v", err)
+	}
+	if afterRestart.Indexed != 0 || afterRestart.Reused != 1 || afterRestart.Tracks[0].Title != "Original Title" {
+		t.Fatalf("restart result = %+v, want persisted reuse", afterRestart)
+	}
+}
+
+func TestLibraryRefreshReportsIndexedReusedAndRemoved(t *testing.T) {
+	root := t.TempDir()
+	one := filepath.Join(root, "one.mp3")
+	two := filepath.Join(root, "two.mp3")
+	mustWriteFile(t, one)
+	mustWriteFile(t, two)
+	library := NewLibrary([]string{root})
+
+	initial, err := library.Refresh()
+	if err != nil {
+		t.Fatalf("initial refresh: %v", err)
+	}
+	if initial.Total != 2 || initial.Indexed != 2 || initial.Reused != 0 || initial.Removed != 0 {
+		t.Fatalf("initial stats = %+v", initial)
+	}
+	if err := os.Remove(two); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	if err := os.WriteFile(one, []byte("changed audio"), 0o600); err != nil {
+		t.Fatalf("change: %v", err)
+	}
+	updated, err := library.Refresh()
+	if err != nil {
+		t.Fatalf("updated refresh: %v", err)
+	}
+	if updated.Total != 1 || updated.Indexed != 1 || updated.Reused != 0 || updated.Removed != 1 {
+		t.Fatalf("updated stats = %+v", updated)
+	}
+}
+
+func TestLibraryListTracksFiltersPaginationAndFacets(t *testing.T) {
+	root := t.TempDir()
+	writeTaggedMP3(t, filepath.Join(root, "a.mp3"), map[string]string{"TIT2": "Alpha", "TPE1": "Alice", "TALB": "Blue"}, "", nil)
+	writeTaggedMP3(t, filepath.Join(root, "b.mp3"), map[string]string{"TIT2": "Beta", "TPE1": "Bob", "TALB": "Blue"}, "", nil)
+	writeTaggedMP3(t, filepath.Join(root, "c.mp3"), map[string]string{"TIT2": "Gamma", "TPE1": "Alice", "TALB": "Green"}, "", nil)
+	library := NewLibrary([]string{root})
+
+	result, err := library.ListTracks(LibraryQuery{Query: "a", Artist: "Alice", Offset: 0, Limit: 1})
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if result.Total != 2 || len(result.Tracks) != 1 || result.Offset != 0 || result.Limit != 1 {
+		t.Fatalf("paged result = %+v", result)
+	}
+	if got, want := strings.Join(result.Artists, ","), "Alice,Bob"; got != want {
+		t.Fatalf("artists = %q, want %q", got, want)
+	}
+	if got, want := strings.Join(result.Albums, ","), "Blue,Green"; got != want {
+		t.Fatalf("albums = %q, want %q", got, want)
+	}
+}
+
+func TestLibraryListTracksRebuildsCorruptIndex(t *testing.T) {
+	root := t.TempDir()
+	indexPath := filepath.Join(t.TempDir(), "library-index.json")
+	mustWriteFile(t, filepath.Join(root, "one.mp3"))
+	if err := os.WriteFile(indexPath, []byte("{not-json"), 0o600); err != nil {
+		t.Fatalf("seed corrupt index: %v", err)
+	}
+
+	result, err := NewLibraryWithIndex([]string{root}, indexPath).ListTracks(LibraryQuery{})
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if result.Total != 1 || result.Indexed != 1 || result.Reused != 0 {
+		t.Fatalf("result = %+v, want rebuilt index", result)
+	}
+}
+
 func TestServerUIRoutesServeEmbeddedHTML(t *testing.T) {
 	handler := NewServerUIHandler()
 	for _, path := range []string{"/", "/ui"} {
@@ -234,13 +482,67 @@ func TestServerUIRendersTrackMetadataAndFetchesArtworkWithAuthHeader(t *testing.
 		t.Fatalf("status = %d", resp.Code)
 	}
 	body := resp.Body.String()
-	for _, want := range []string{"artist", "album", "artwork_url", "fetch(t.artwork_url"} {
+	for _, want := range []string{"artist", "album", "artwork_url", "fetch(t.artwork_url", "artistFilter", "albumFilter", "prevPage", "nextPage", "pageInfo", "/api/v1/library/refresh"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("ui html missing %q", want)
 		}
 	}
 	if strings.Contains(body, "artwork_url+'?") {
 		t.Fatalf("ui appears to put token in artwork URL")
+	}
+}
+
+func TestServerUIExposesMultiroomAndSpeakerControls(t *testing.T) {
+	html := NewServerUIHandler()
+	resp := controlAPIRequest(t, html, http.MethodGet, "/ui", "", nil)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("status = %d", resp.Code)
+	}
+	body := resp.Body.String()
+	for _, want := range []string{
+		"position_ms",
+		"current_index",
+		"seek_relative",
+		"next",
+		"previous",
+		"repeat_off",
+		"repeat_one",
+		"repeat_all",
+		"shuffle",
+		"unshuffle",
+		"/api/v1/groups",
+		"method:'DELETE'",
+		"/api/v1/groups/'+encodeURIComponent(group)+'/members",
+		"/api/v1/topology",
+		"/api/v1/groups/'+encodeURIComponent(group)+'/speaker-control",
+		"/api/v1/speakers/'+encodeURIComponent(speakerID)+'/control",
+		"Apply calibration",
+		"RTT/clock offset 尚未由 client/state 上报",
+		"buffer_capacity_bytes",
+		"supported_commands",
+		"static_delay_ms",
+		"codec",
+		"volume",
+		"mute",
+		"set_static_delay",
+		"snapshot.speakers",
+		"online",
+		"muted",
+		"/api/v1/groups/'+encodeURIComponent(group)+'/queue",
+		"/api/v1/playlists",
+		"Append",
+		"Play next",
+		"Move up",
+		"Move down",
+		"Clear",
+		"Save playlist",
+		"Load playlist",
+		"Delete playlist",
+		"align-items:start",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("ui html missing %q", want)
+		}
 	}
 }
 
@@ -360,4 +662,48 @@ func minimalStreamInfo() []byte {
 	packed := sampleRate<<44 | channelsMinusOne<<41 | bitsPerSampleMinusOne<<36 | nSamples
 	binary.BigEndian.PutUint64(body[10:18], packed)
 	return body
+}
+
+func writeLibraryWAV(t *testing.T, path string, sampleRate uint32, channels, bits uint16, samples []int32) {
+	t.Helper()
+	bytesPerSample := int(bits / 8)
+	blockAlign := channels * bits / 8
+	byteRate := sampleRate * uint32(blockAlign)
+
+	var fmtChunk bytes.Buffer
+	_ = binary.Write(&fmtChunk, binary.LittleEndian, uint16(1))
+	_ = binary.Write(&fmtChunk, binary.LittleEndian, channels)
+	_ = binary.Write(&fmtChunk, binary.LittleEndian, sampleRate)
+	_ = binary.Write(&fmtChunk, binary.LittleEndian, byteRate)
+	_ = binary.Write(&fmtChunk, binary.LittleEndian, blockAlign)
+	_ = binary.Write(&fmtChunk, binary.LittleEndian, bits)
+
+	var data bytes.Buffer
+	for _, sample := range samples {
+		switch bytesPerSample {
+		case 2:
+			_ = binary.Write(&data, binary.LittleEndian, int16(sample))
+		case 3:
+			data.Write([]byte{byte(sample), byte(sample >> 8), byte(sample >> 16)})
+		case 4:
+			_ = binary.Write(&data, binary.LittleEndian, sample)
+		}
+	}
+
+	var out bytes.Buffer
+	out.WriteString("RIFF")
+	_ = binary.Write(&out, binary.LittleEndian, uint32(4+8+fmtChunk.Len()+8+data.Len()))
+	out.WriteString("WAVE")
+	out.WriteString("fmt ")
+	_ = binary.Write(&out, binary.LittleEndian, uint32(fmtChunk.Len()))
+	out.Write(fmtChunk.Bytes())
+	out.WriteString("data")
+	_ = binary.Write(&out, binary.LittleEndian, uint32(data.Len()))
+	out.Write(data.Bytes())
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(path, out.Bytes(), 0o600); err != nil {
+		t.Fatalf("write wav: %v", err)
+	}
 }

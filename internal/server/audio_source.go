@@ -88,8 +88,13 @@ func newAudioSource(pathOrURL string, loop bool) (AudioSource, error) {
 			if err != nil {
 				return nil, err
 			}
+		case ".wav":
+			source, err = newWAVSource(pathOrURL, loop)
+			if err != nil {
+				return nil, err
+			}
 		default:
-			return nil, fmt.Errorf("unsupported audio format: %s (supported: .mp3, .flac)", ext)
+			return nil, fmt.Errorf("unsupported audio format: %s (supported: .mp3, .flac, .wav)", ext)
 		}
 	}
 
@@ -109,6 +114,8 @@ type MP3Source struct {
 	title           string
 	artist          string
 	album           string
+	artwork         *metadata.Artwork
+	replayGainTrack *float64
 	loop            bool
 	positionSamples int64
 	durationMS      int64
@@ -132,20 +139,22 @@ func newMP3Source(filePath string, loop bool) (*MP3Source, error) {
 	}
 
 	tags, _ := metadata.Read(filePath)
-	tags = metadata.ApplyFallback(tags, filePath)
+	tags = metadata.MergeArtwork(metadata.ApplyFallback(tags, filePath), filePath)
 
 	log.Printf("Loaded MP3: %s (sample rate: %d Hz)", tags.Title, decoder.SampleRate())
 
 	return &MP3Source{
-		file:       f,
-		decoder:    decoder,
-		sampleRate: decoder.SampleRate(),
-		channels:   2, // MP3 decoder outputs stereo
-		title:      tags.Title,
-		artist:     metadataOrUnknown(tags.Artist, "Unknown Artist"),
-		album:      metadataOrUnknown(tags.Album, "Unknown Album"),
-		loop:       loop,
-		durationMS: decoder.Length() * 1000 / int64(decoder.SampleRate()*2*2),
+		file:            f,
+		decoder:         decoder,
+		sampleRate:      decoder.SampleRate(),
+		channels:        2, // MP3 decoder outputs stereo
+		title:           tags.Title,
+		artist:          metadataOrUnknown(tags.Artist, "Unknown Artist"),
+		album:           metadataOrUnknown(tags.Album, "Unknown Album"),
+		artwork:         tags.Artwork,
+		replayGainTrack: tags.ReplayGainTrackGainDB,
+		loop:            loop,
+		durationMS:      decoder.Length() * 1000 / int64(decoder.SampleRate()*2*2),
 	}, nil
 }
 
@@ -191,6 +200,16 @@ func (s *MP3Source) Channels() int   { return s.channels }
 func (s *MP3Source) Metadata() (string, string, string) {
 	return s.title, s.artist, s.album
 }
+func (s *MP3Source) Artwork() ([]byte, string, bool) {
+	data, contentType, err := metadata.LoadArtwork(s.artwork)
+	return data, contentType, err == nil
+}
+func (s *MP3Source) ReplayGainTrackGainDB() (float64, bool) {
+	if s.replayGainTrack == nil {
+		return 0, false
+	}
+	return *s.replayGainTrack, true
+}
 func (s *MP3Source) Close() error {
 	return s.file.Close()
 }
@@ -227,6 +246,8 @@ type FLACSource struct {
 	title           string
 	artist          string
 	album           string
+	artwork         *metadata.Artwork
+	replayGainTrack *float64
 	loop            bool
 	positionSamples int64
 	durationMS      int64
@@ -259,7 +280,7 @@ func newFLACSource(filePath string, loop bool) (*FLACSource, error) {
 	bitDepth := int(info.BitsPerSample)
 
 	tags, _ := metadata.Read(filePath)
-	tags = metadata.ApplyFallback(tags, filePath)
+	tags = metadata.MergeArtwork(metadata.ApplyFallback(tags, filePath), filePath)
 	if tags.DurationMS == 0 {
 		tags.DurationMS = int64(info.NSamples) * 1000 / int64(sampleRate)
 	}
@@ -268,16 +289,18 @@ func newFLACSource(filePath string, loop bool) (*FLACSource, error) {
 		tags.Title, sampleRate, channels, bitDepth)
 
 	return &FLACSource{
-		file:       f,
-		stream:     stream,
-		sampleRate: sampleRate,
-		channels:   channels,
-		bitDepth:   bitDepth,
-		title:      tags.Title,
-		artist:     metadataOrUnknown(tags.Artist, "Unknown Artist"),
-		album:      metadataOrUnknown(tags.Album, "Unknown Album"),
-		loop:       loop,
-		durationMS: tags.DurationMS,
+		file:            f,
+		stream:          stream,
+		sampleRate:      sampleRate,
+		channels:        channels,
+		bitDepth:        bitDepth,
+		title:           tags.Title,
+		artist:          metadataOrUnknown(tags.Artist, "Unknown Artist"),
+		album:           metadataOrUnknown(tags.Album, "Unknown Album"),
+		artwork:         tags.Artwork,
+		replayGainTrack: tags.ReplayGainTrackGainDB,
+		loop:            loop,
+		durationMS:      tags.DurationMS,
 	}, nil
 }
 
@@ -393,6 +416,16 @@ func (s *FLACSource) SampleRate() int { return s.sampleRate }
 func (s *FLACSource) Channels() int   { return s.channels }
 func (s *FLACSource) Metadata() (string, string, string) {
 	return s.title, s.artist, s.album
+}
+func (s *FLACSource) Artwork() ([]byte, string, bool) {
+	data, contentType, err := metadata.LoadArtwork(s.artwork)
+	return data, contentType, err == nil
+}
+func (s *FLACSource) ReplayGainTrackGainDB() (float64, bool) {
+	if s.replayGainTrack == nil {
+		return 0, false
+	}
+	return *s.replayGainTrack, true
 }
 func (s *FLACSource) Close() error {
 	return s.file.Close()

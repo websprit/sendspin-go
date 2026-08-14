@@ -81,6 +81,10 @@ type controlPlaybackRequest struct {
 	PositionMS *int64          `json:"position_ms,omitempty"`
 }
 
+type controlPlaylistsResponse struct {
+	Playlists map[string]PlaylistSpec `json:"playlists"`
+}
+
 type controlSpeakerCommandSender interface {
 	SendSpeakerCommand(context.Context, string, protocol.PlayerCommand) error
 }
@@ -154,8 +158,14 @@ func (api *controlAPIServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		api.handleDiagnostics(w, r)
 	case path == "/library/tracks" && r.Method == http.MethodGet:
 		api.handleLibraryTracks(w, r)
+	case path == "/library/refresh" && r.Method == http.MethodPost:
+		api.handleLibraryRefresh(w, r)
 	case strings.HasPrefix(path, "/library/tracks/") && strings.HasSuffix(path, "/artwork") && r.Method == http.MethodGet:
 		api.handleLibraryTrackArtwork(w, r, strings.TrimPrefix(path, "/library/tracks/"))
+	case path == "/playlists" && r.Method == http.MethodGet:
+		api.handleListPlaylists(w, r)
+	case strings.HasPrefix(path, "/playlists/"):
+		api.handlePlaylistPath(w, r, strings.TrimPrefix(path, "/playlists/"))
 	case path == "/groups" && r.Method == http.MethodPost:
 		api.handleCreateGroup(w, r)
 	case path == "/topology" && r.Method == http.MethodPut:
@@ -169,6 +179,15 @@ func (api *controlAPIServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		api.writeError(w, r, http.StatusNotFound, "not_found", "control API route not found", nil)
 	}
+}
+
+func (api *controlAPIServer) handleListPlaylists(w http.ResponseWriter, r *http.Request) {
+	snapshot, err := api.coordinator.Snapshot(r.Context())
+	if err != nil {
+		api.writeError(w, r, http.StatusInternalServerError, "internal_error", err.Error(), err)
+		return
+	}
+	writeControlJSON(w, http.StatusOK, snapshot.Revision, controlPlaylistsResponse{Playlists: snapshot.NamedPlaylists})
 }
 
 func (api *controlAPIServer) handleHealthz(w http.ResponseWriter, r *http.Request) {
@@ -254,20 +273,69 @@ func (api *controlAPIServer) uptimeSeconds() float64 {
 }
 
 func (api *controlAPIServer) handleLibraryTracks(w http.ResponseWriter, r *http.Request) {
-	if api.library == nil {
-		writeControlJSON(w, http.StatusOK, api.currentRevision(r.Context()), struct {
-			Tracks []LibraryTrack `json:"tracks"`
-		}{Tracks: []LibraryTrack{}})
+	query, err := libraryQueryFromRequest(r)
+	if err != nil {
+		api.writeError(w, r, http.StatusBadRequest, "bad_request", err.Error(), err)
 		return
 	}
-	tracks, err := api.library.Tracks(r.URL.Query().Get("query"))
+	if api.library == nil {
+		writeControlJSON(w, http.StatusOK, api.currentRevision(r.Context()), LibraryListResult{
+			Tracks:  []LibraryTrack{},
+			Offset:  query.Offset,
+			Limit:   query.Limit,
+			Artists: []string{},
+			Albums:  []string{},
+		})
+		return
+	}
+	result, err := api.library.ListTracks(query)
 	if err != nil {
 		api.writeError(w, r, http.StatusInternalServerError, "library_scan_failed", err.Error(), err)
 		return
 	}
-	writeControlJSON(w, http.StatusOK, api.currentRevision(r.Context()), struct {
-		Tracks []LibraryTrack `json:"tracks"`
-	}{Tracks: tracks})
+	writeControlJSON(w, http.StatusOK, api.currentRevision(r.Context()), result)
+}
+
+func (api *controlAPIServer) handleLibraryRefresh(w http.ResponseWriter, r *http.Request) {
+	var req struct{}
+	if err := decodeControlJSON(r, &req); err != nil {
+		api.writeError(w, r, http.StatusBadRequest, "bad_json", err.Error(), err)
+		return
+	}
+	if api.library == nil {
+		writeControlJSON(w, http.StatusOK, api.currentRevision(r.Context()), LibraryRefreshStats{})
+		return
+	}
+	stats, err := api.library.Refresh()
+	if err != nil {
+		api.writeError(w, r, http.StatusInternalServerError, "library_refresh_failed", err.Error(), err)
+		return
+	}
+	writeControlJSON(w, http.StatusOK, api.currentRevision(r.Context()), stats)
+}
+
+func libraryQueryFromRequest(r *http.Request) (LibraryQuery, error) {
+	values := r.URL.Query()
+	query := LibraryQuery{
+		Query:  values.Get("query"),
+		Artist: values.Get("artist"),
+		Album:  values.Get("album"),
+	}
+	if raw := strings.TrimSpace(values.Get("offset")); raw != "" {
+		offset, err := strconv.Atoi(raw)
+		if err != nil || offset < 0 {
+			return LibraryQuery{}, fmt.Errorf("offset must be a non-negative integer")
+		}
+		query.Offset = offset
+	}
+	if raw := strings.TrimSpace(values.Get("limit")); raw != "" {
+		limit, err := strconv.Atoi(raw)
+		if err != nil || limit < 0 {
+			return LibraryQuery{}, fmt.Errorf("limit must be a non-negative integer")
+		}
+		query.Limit = limit
+	}
+	return query.normalized()
 }
 
 func (api *controlAPIServer) handleLibraryTrackArtwork(w http.ResponseWriter, r *http.Request, suffix string) {
@@ -364,11 +432,57 @@ func (api *controlAPIServer) handleGroupPath(w http.ResponseWriter, r *http.Requ
 		api.handlePlaybackControl(w, r, groupID)
 		return
 	}
+	if len(parts) == 2 && parts[1] == "queue" && r.Method == http.MethodPost {
+		api.handleQueueCommand(w, r, groupID)
+		return
+	}
 	if len(parts) == 2 && parts[1] == "speaker-control" && r.Method == http.MethodPost {
 		api.handleGroupSpeakerControl(w, r, groupID)
 		return
 	}
 	api.writeError(w, r, http.StatusNotFound, "not_found", "group route not found", nil)
+}
+
+func (api *controlAPIServer) handlePlaylistPath(w http.ResponseWriter, r *http.Request, suffix string) {
+	name := strings.Trim(strings.TrimSpace(suffix), "/")
+	if name == "" || strings.Contains(name, "/") {
+		api.writeError(w, r, http.StatusNotFound, "not_found", "playlist route not found", nil)
+		return
+	}
+	switch r.Method {
+	case http.MethodPut:
+		var playlist PlaylistSpec
+		if err := decodeControlJSON(r, &playlist); err != nil {
+			api.writeError(w, r, http.StatusBadRequest, "bad_json", err.Error(), err)
+			return
+		}
+		result, err := api.apply(r, MultiroomCommand{
+			Type:             MultiroomCommandSavePlaylist,
+			ExpectedRevision: expectedRevisionFromRequest(r),
+			IdempotencyKey:   strings.TrimSpace(r.Header.Get("Idempotency-Key")),
+			PlaylistName:     name,
+			Playlist:         &playlist,
+		})
+		if err != nil {
+			api.writeApplyError(w, r, err)
+			return
+		}
+		writeControlJSON(w, http.StatusOK, result.Revision, result)
+	case http.MethodDelete:
+		result, err := api.apply(r, MultiroomCommand{
+			Type:             MultiroomCommandDeletePlaylist,
+			ExpectedRevision: expectedRevisionFromRequest(r),
+			IdempotencyKey:   strings.TrimSpace(r.Header.Get("Idempotency-Key")),
+			PlaylistName:     name,
+		})
+		if err != nil {
+			api.writeApplyError(w, r, err)
+			return
+		}
+		writeControlJSON(w, http.StatusOK, result.Revision, result)
+	default:
+		api.writeError(w, r, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed for playlist", nil)
+	}
 }
 
 func (api *controlAPIServer) handleSpeakerPath(w http.ResponseWriter, r *http.Request, suffix string) {
@@ -547,6 +661,26 @@ func (api *controlAPIServer) handlePlaybackControl(w http.ResponseWriter, r *htt
 		GroupID:          groupID,
 		Control:          req.Command,
 		PositionMS:       req.PositionMS,
+	})
+	if err != nil {
+		api.writeApplyError(w, r, err)
+		return
+	}
+	writeControlJSON(w, http.StatusOK, result.Revision, result)
+}
+
+func (api *controlAPIServer) handleQueueCommand(w http.ResponseWriter, r *http.Request, groupID string) {
+	var req MultiroomQueueCommand
+	if err := decodeControlJSON(r, &req); err != nil {
+		api.writeError(w, r, http.StatusBadRequest, "bad_json", err.Error(), err)
+		return
+	}
+	result, err := api.apply(r, MultiroomCommand{
+		Type:             MultiroomCommandQueue,
+		ExpectedRevision: expectedRevisionFromRequest(r),
+		IdempotencyKey:   strings.TrimSpace(r.Header.Get("Idempotency-Key")),
+		GroupID:          groupID,
+		Queue:            req,
 	})
 	if err != nil {
 		api.writeApplyError(w, r, err)

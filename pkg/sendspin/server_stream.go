@@ -113,6 +113,14 @@ func CreateArtworkChunk(channel int, timestamp int64, imageData []byte) []byte {
 	return chunk
 }
 
+func CreateVisualizerChunk(messageType int, timestamp int64, payload []byte) []byte {
+	chunk := make([]byte, protocol.BinaryMessageHeaderSize+len(payload))
+	chunk[0] = byte(messageType)
+	binary.BigEndian.PutUint64(chunk[1:protocol.BinaryMessageHeaderSize], uint64(timestamp))
+	copy(chunk[protocol.BinaryMessageHeaderSize:], payload)
+	return chunk
+}
+
 // convertToInt16 converts int32 samples to int16 (for Opus encoding)
 func convertToInt16(samples []int32) []int16 {
 	result := make([]int16, len(samples))
