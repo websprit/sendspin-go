@@ -96,12 +96,13 @@ type ServerHello struct {
 
 // ClientStateMessage is sent as client/state with role-specific objects
 type ClientStateMessage struct {
-	Player *PlayerState `json:"player,omitempty"`
+	Available *bool        `json:"available,omitempty"`
+	Player    *PlayerState `json:"player,omitempty"`
 }
 
 // PlayerState reports the player's current state per spec
 type PlayerState struct {
-	State             string   `json:"state"`                        // "synchronized", "error", or "external_source"
+	State             string   `json:"state,omitempty"`              // "synchronized", "error", or legacy "external_source"
 	Volume            int      `json:"volume,omitempty"`             // 0-100, if volume command supported
 	Muted             bool     `json:"muted,omitempty"`              // if mute command supported
 	StaticDelayMS     *int     `json:"static_delay_ms,omitempty"`    // fixed output delay reported by the player
@@ -131,6 +132,15 @@ func (c PlayerCommand) MarshalJSON() ([]byte, error) {
 		fields["static_delay_ms"] = c.StaticDelayMS
 	}
 	return json.Marshal(fields)
+}
+
+// ControllerCommand is the controller-role client/command payload.
+// Optional numeric fields are pointers so zero is preserved when present.
+type ControllerCommand struct {
+	Command        string `json:"command"`
+	Volume         *int   `json:"volume,omitempty"`
+	VolumeRelative *int   `json:"volume_relative,omitempty"`
+	PositionMS     *int64 `json:"position_ms,omitempty"`
 }
 
 type StreamStartPlayer struct {
@@ -275,8 +285,10 @@ type ProgressState struct {
 // backward compatibility with v1 clients that read them from metadata.
 type ControllerState struct {
 	SupportedCommands []string `json:"supported_commands"`
-	Volume            int      `json:"volume"`  // Group volume 0-100
-	Muted             bool     `json:"muted"`   // Group mute state
+	Volume            int      `json:"volume"` // Group volume 0-100
+	Muted             bool     `json:"muted"`  // Group mute state
+	PositionMS        int64    `json:"position_ms"`
+	SeekMaxMS         int64    `json:"seek_max_ms"`
 	Repeat            string   `json:"repeat"`  // "off", "one", "all"
 	Shuffle           bool     `json:"shuffle"` // Shuffle enabled
 }

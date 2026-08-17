@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -220,6 +221,140 @@ func TestServerMultiroomSeekWhilePausedPreparesResumePosition(t *testing.T) {
 	}
 }
 
+func TestServerMultiroomGroupVolumeSendsRedistributedSpeakerCommands(t *testing.T) {
+	server, err := NewServer(ServerConfig{Source: NewTestTone(48000, 2)})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer server.defaultRuntime.Close()
+	snapshot, err := server.Multiroom().Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	groupID := snapshot.DefaultGroupID
+
+	left := newRuntimeTestClient("left")
+	right := newRuntimeTestClient("right")
+	for _, client := range []*ServerClient{left, right} {
+		client.capabilities.SupportedCommands = []string{"volume"}
+		server.clients[client.ID()] = client
+		server.multiroom.connectClient(client)
+		client.setGroupID(server.defaultRuntime.group.ID())
+		server.defaultRuntime.group.addClient(client)
+	}
+	left.volume = 20
+	right.volume = 80
+	server.multiroom.clientStateChanged(left)
+	server.multiroom.clientStateChanged(right)
+	drainSendChan(left.sendChan)
+	drainSendChan(right.sendChan)
+
+	result, err := server.Multiroom().Apply(context.Background(), MultiroomCommand{
+		Type:    MultiroomCommandControlPlayback,
+		GroupID: groupID,
+		Control: PlaybackControlVolume,
+		Volume:  intPointer(90),
+	})
+	if err != nil {
+		t.Fatalf("group volume: %v", err)
+	}
+	if result.Snapshot.Speakers["left"].Volume != 80 || result.Snapshot.Speakers["right"].Volume != 100 {
+		t.Fatalf("snapshot volumes = %+v", result.Snapshot.Speakers)
+	}
+	assertQueuedPlayerCommand(t, left, "volume", 80, false)
+	assertQueuedPlayerCommand(t, right, "volume", 100, false)
+}
+
+func TestServerMultiroomGroupVolumeRollsBackWhenAnyPlayerRejectsCommand(t *testing.T) {
+	server, err := NewServer(ServerConfig{Source: NewTestTone(48000, 2)})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer server.defaultRuntime.Close()
+	groupID := server.defaultRuntime.group.ID()
+
+	left := newRuntimeTestClient("left")
+	right := newRuntimeTestClient("right")
+	for _, client := range []*ServerClient{left, right} {
+		client.capabilities.SupportedCommands = []string{"volume"}
+		server.clients[client.ID()] = client
+		server.multiroom.connectClient(client)
+		client.volume = 10
+		server.multiroom.clientStateChanged(client)
+		drainSendChan(client.sendChan)
+	}
+	right.sendChan = make(chan interface{}, 1)
+	right.sendChan <- protocol.Message{Type: "occupied"}
+
+	_, err = server.Multiroom().Apply(context.Background(), MultiroomCommand{
+		Type: MultiroomCommandControlPlayback, GroupID: groupID,
+		Control: PlaybackControlVolume, Volume: intPointer(50),
+	})
+	if err == nil {
+		t.Fatal("group volume succeeded despite one full client queue")
+	}
+	snapshot, snapshotErr := server.Multiroom().Snapshot(context.Background())
+	if snapshotErr != nil {
+		t.Fatalf("Snapshot: %v", snapshotErr)
+	}
+	if snapshot.Speakers["left"].Volume != 10 || snapshot.Speakers["right"].Volume != 10 || snapshot.Groups[groupID].Volume != 10 {
+		t.Fatalf("failed command changed state: %+v", snapshot)
+	}
+	messages := drainSendChan(left.sendChan)
+	volumes := make([]int, 0, 2)
+	for _, raw := range messages {
+		message, ok := raw.(protocol.Message)
+		if !ok || message.Type != "server/command" {
+			continue
+		}
+		payload, ok := message.Payload.(protocol.ServerCommandMessage)
+		if ok && payload.Player != nil && payload.Player.Command == "volume" {
+			volumes = append(volumes, payload.Player.Volume)
+		}
+	}
+	if !reflect.DeepEqual(volumes, []int{50, 10}) {
+		t.Fatalf("left volume command sequence = %v, want apply then compensation", volumes)
+	}
+}
+
+func assertQueuedPlayerCommand(t *testing.T, client *ServerClient, command string, volume int, mute bool) {
+	t.Helper()
+	msgs := drainSendChan(client.sendChan)
+	if len(msgs) == 0 {
+		t.Fatalf("client %s received no command", client.ID())
+	}
+	var msg protocol.Message
+	found := false
+	for _, candidate := range msgs {
+		typed, ok := candidate.(protocol.Message)
+		if ok && typed.Type == "server/command" {
+			msg = typed
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("client %s messages = %#v, want server/command", client.ID(), msgs)
+	}
+	payload, ok := msg.Payload.(protocol.ServerCommandMessage)
+	if !ok || payload.Player == nil {
+		t.Fatalf("client %s payload = %#v, want player command", client.ID(), msg.Payload)
+	}
+	if payload.Player.Command != command {
+		t.Fatalf("client %s command = %+v, want %s", client.ID(), payload.Player, command)
+	}
+	switch command {
+	case "volume":
+		if payload.Player.Volume != volume {
+			t.Fatalf("client %s volume = %d, want %d", client.ID(), payload.Player.Volume, volume)
+		}
+	case "mute":
+		if payload.Player.Mute != mute {
+			t.Fatalf("client %s mute = %v, want %v", client.ID(), payload.Player.Mute, mute)
+		}
+	}
+}
+
 func TestServerMultiroomFailedSeekClosesPreparedSource(t *testing.T) {
 	prepared := &seekableRuntimeTestSource{
 		runtimeTestSource: runtimeTestSource{rate: 48000, channels: 2},
@@ -402,8 +537,8 @@ func TestServerMultiroomSpeakerSnapshotIncludesCalibrationFields(t *testing.T) {
 	if speaker.StaticDelayMS != 375 {
 		t.Fatalf("speaker static delay after state change = %+v, want 375", speaker)
 	}
-	if got := strings.Join(speaker.SupportedCommands, ","); got != "set_static_delay" {
-		t.Fatalf("speaker supported commands after state change = %q", got)
+	if got := strings.Join(speaker.SupportedCommands, ","); got != "volume,mute,set_static_delay" {
+		t.Fatalf("speaker supported commands after state change = %q, want hello and state capabilities merged", got)
 	}
 }
 
@@ -415,6 +550,8 @@ func TestServerClientStateUpdatesSpeakerCalibrationFields(t *testing.T) {
 	defer server.defaultRuntime.Close()
 
 	client := newRuntimeTestClient("speaker-a")
+	client.capabilities.SupportedCommands = []string{"volume", "mute"}
+	server.clients[client.ID()] = client
 	server.multiroom.connectClient(client)
 
 	server.handleClientState(client, protocol.ClientStateMessage{
@@ -435,8 +572,405 @@ func TestServerClientStateUpdatesSpeakerCalibrationFields(t *testing.T) {
 	if speaker.StaticDelayMS != 415 || speaker.Volume != 81 || !speaker.Muted {
 		t.Fatalf("speaker snapshot after client/state = %+v, want reported state", speaker)
 	}
-	if got := strings.Join(speaker.SupportedCommands, ","); got != "set_static_delay" {
-		t.Fatalf("speaker supported_commands after client/state = %q", got)
+	if got := strings.Join(speaker.SupportedCommands, ","); got != "volume,mute,set_static_delay" {
+		t.Fatalf("speaker supported_commands after client/state = %q, want hello and state capabilities merged", got)
+	}
+
+	server.handleClientState(client, protocol.ClientStateMessage{Player: &protocol.PlayerState{
+		State: "synchronized", SupportedCommands: []string{"volume", "mute"},
+	}})
+	snapshot, err = server.Multiroom().Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("Snapshot after withdrawal: %v", err)
+	}
+	if got := strings.Join(snapshot.Speakers["speaker-a"].SupportedCommands, ","); got != "volume,mute" {
+		t.Fatalf("speaker supported_commands after withdrawal = %q, want hello commands only", got)
+	}
+}
+
+func TestSendSpeakerCommandReflectsPlayerAndGroupState(t *testing.T) {
+	store := NewJSONMultiroomStore(filepath.Join(t.TempDir(), "multiroom.json"))
+	server, err := NewServer(ServerConfig{Source: &runtimeTestSource{rate: 48000, channels: 2}, MultiroomStore: store})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer server.defaultRuntime.Close()
+
+	client := newRuntimeTestClient("speaker-a")
+	client.capabilities.SupportedCommands = []string{"volume", "mute"}
+	server.clients[client.ID()] = client
+	server.multiroom.connectClient(client)
+
+	if err := server.multiroom.SendSpeakerCommand(context.Background(), "speaker-a", protocol.PlayerCommand{Command: "volume", Volume: 37}); err != nil {
+		t.Fatalf("volume command: %v", err)
+	}
+	snapshot, err := server.Multiroom().Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	if got := snapshot.Speakers["speaker-a"].Volume; got != 37 {
+		t.Fatalf("speaker volume = %d, want 37", got)
+	}
+	if got := snapshot.Groups[snapshot.DefaultGroupID].Volume; got != 37 {
+		t.Fatalf("group volume = %d, want aggregate 37", got)
+	}
+	persisted, err := store.Load(context.Background())
+	if err != nil {
+		t.Fatalf("Load persisted state: %v", err)
+	}
+	if persisted.Revision != snapshot.Revision || persisted.Speakers["speaker-a"].Volume != 37 {
+		t.Fatalf("persisted state = %+v, want revision %d and volume 37", persisted, snapshot.Revision)
+	}
+}
+
+func TestSendSpeakerCommandCompensatesDeviceWhenPersistenceFails(t *testing.T) {
+	server, err := NewServer(ServerConfig{Source: &runtimeTestSource{rate: 48000, channels: 2}, MultiroomStore: failingMultiroomStore{}})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer server.defaultRuntime.Close()
+	client := newRuntimeTestClient("speaker-a")
+	client.capabilities.SupportedCommands = []string{"volume"}
+	server.clients[client.ID()] = client
+	server.multiroom.connectClient(client)
+	drainSendChan(client.sendChan)
+
+	err = server.multiroom.SendSpeakerCommand(context.Background(), client.ID(), protocol.PlayerCommand{Command: "volume", Volume: 37})
+	if err == nil {
+		t.Fatal("volume command succeeded despite persistence failure")
+	}
+	messages := drainSendChan(client.sendChan)
+	volumes := []int{}
+	for _, raw := range messages {
+		message, ok := raw.(protocol.Message)
+		if !ok || message.Type != "server/command" {
+			continue
+		}
+		payload, ok := message.Payload.(protocol.ServerCommandMessage)
+		if ok && payload.Player != nil && payload.Player.Command == "volume" {
+			volumes = append(volumes, payload.Player.Volume)
+		}
+	}
+	if !reflect.DeepEqual(volumes, []int{37, 0}) {
+		t.Fatalf("device volume sequence = %v, want command then compensation", volumes)
+	}
+	snapshot, snapshotErr := server.Multiroom().Snapshot(context.Background())
+	if snapshotErr != nil {
+		t.Fatalf("Snapshot: %v", snapshotErr)
+	}
+	if snapshot.Speakers[client.ID()].Volume != 0 {
+		t.Fatalf("snapshot volume = %d, want unchanged 0", snapshot.Speakers[client.ID()].Volume)
+	}
+}
+
+func TestSwitchSpeakerGroupCyclesPlayerThroughSoloAndPlayingGroup(t *testing.T) {
+	server, err := NewServer(ServerConfig{
+		Source: NewTestTone(48000, 2),
+		SourceFactory: func(context.Context, SourceSpec) (AudioSource, error) {
+			return NewTestTone(48000, 2), nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer server.defaultRuntime.Close()
+
+	client := newRuntimeTestClient("speaker-a")
+	server.clients[client.ID()] = client
+	runtime := server.multiroom.connectClient(client)
+	client.setGroupID(runtime.group.ID())
+	runtime.group.addClient(client)
+	defaultID := runtime.group.ID()
+
+	result, err := server.multiroom.SwitchSpeakerGroup(context.Background(), client.ID())
+	if err != nil {
+		t.Fatalf("switch to solo: %v", err)
+	}
+	if got := result.Snapshot.Speakers[client.ID()].GroupID; got != "solo:"+client.ID() {
+		t.Fatalf("group after first switch = %q, want solo", got)
+	}
+	result, err = server.multiroom.SwitchSpeakerGroup(context.Background(), client.ID())
+	if err != nil {
+		t.Fatalf("switch to playing group: %v", err)
+	}
+	if got := result.Snapshot.Speakers[client.ID()].GroupID; got != defaultID {
+		t.Fatalf("group after second switch = %q, want %q", got, defaultID)
+	}
+}
+
+func TestSwitchSpeakerGroupKeepsStableCycleAcrossMembershipChanges(t *testing.T) {
+	store := NewJSONMultiroomStore(filepath.Join(t.TempDir(), "multiroom.json"))
+	server, err := NewServer(ServerConfig{
+		Source:         NewTestTone(48000, 2),
+		MultiroomStore: store,
+		SourceFactory: func(context.Context, SourceSpec) (AudioSource, error) {
+			return NewTestTone(48000, 2), nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer func() {
+		for _, runtime := range server.runtimes {
+			runtime.Close()
+		}
+	}()
+
+	client := newRuntimeTestClient("speaker-a")
+	server.clients[client.ID()] = client
+	runtime := server.multiroom.connectClient(client)
+	client.setGroupID(runtime.group.ID())
+	defaultID := runtime.group.ID()
+
+	commands := []MultiroomCommand{
+		{Type: MultiroomCommandReplaceMembers, GroupID: defaultID, Members: []string{client.ID(), "peer-a"}},
+		{Type: MultiroomCommandCreateGroup, Group: MultiroomGroupSpec{ID: "room-b", Name: "Room B", PlaybackState: "playing"}},
+		{Type: MultiroomCommandReplaceMembers, GroupID: "room-b", Members: []string{"peer-b"}},
+		{Type: MultiroomCommandCreateGroup, Group: MultiroomGroupSpec{ID: "room-c", Name: "Room C", PlaybackState: "playing"}},
+		{Type: MultiroomCommandReplaceMembers, GroupID: "room-c", Members: []string{"peer-c"}},
+	}
+	for _, command := range commands {
+		if _, err := server.multiroom.Apply(context.Background(), command); err != nil {
+			t.Fatalf("prepare topology with %+v: %v", command, err)
+		}
+	}
+
+	visited := make(map[string]bool)
+	for i := 0; i < 3; i++ {
+		result, err := server.multiroom.SwitchSpeakerGroup(context.Background(), client.ID())
+		if err != nil {
+			t.Fatalf("switch %d: %v", i+1, err)
+		}
+		groupID := result.Snapshot.Speakers[client.ID()].GroupID
+		if visited[groupID] {
+			t.Fatalf("cycle repeated %q before visiting every target: %+v", groupID, visited)
+		}
+		visited[groupID] = true
+	}
+	for _, groupID := range []string{"room-b", "room-c", "solo:" + client.ID()} {
+		if !visited[groupID] {
+			t.Fatalf("stable cycle did not visit %q: %+v", groupID, visited)
+		}
+	}
+	result, err := server.multiroom.SwitchSpeakerGroup(context.Background(), client.ID())
+	if err != nil {
+		t.Fatalf("switch back to default: %v", err)
+	}
+	if got := result.Snapshot.Speakers[client.ID()].GroupID; got != defaultID {
+		t.Fatalf("group after full cycle = %q, want %q", got, defaultID)
+	}
+	persisted, err := store.Load(context.Background())
+	if err != nil {
+		t.Fatalf("Load persisted cycle: %v", err)
+	}
+	if _, ok := persisted.SwitchCycles[client.ID()]; !ok {
+		t.Fatalf("persisted snapshot lost switch cycle: %+v", persisted.SwitchCycles)
+	}
+}
+
+func TestSwitchSpeakerGroupPrioritizesActualMultiClientGroup(t *testing.T) {
+	server, err := NewServer(ServerConfig{
+		Source: NewTestTone(48000, 2),
+		SourceFactory: func(context.Context, SourceSpec) (AudioSource, error) {
+			return NewTestTone(48000, 2), nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer func() {
+		for _, runtime := range server.runtimes {
+			runtime.Close()
+		}
+	}()
+	client := newRuntimeTestClient("speaker-a")
+	server.clients[client.ID()] = client
+	server.multiroom.connectClient(client)
+
+	commands := []MultiroomCommand{
+		{Type: MultiroomCommandCreateGroup, Group: MultiroomGroupSpec{ID: "z-current", PlaybackState: "playing"}},
+		{Type: MultiroomCommandReplaceMembers, GroupID: "z-current", Members: []string{client.ID(), "peer-a"}},
+		{Type: MultiroomCommandCreateGroup, Group: MultiroomGroupSpec{ID: "a-single", PlaybackState: "playing"}},
+		{Type: MultiroomCommandReplaceMembers, GroupID: "a-single", Members: []string{"peer-b"}},
+	}
+	for _, command := range commands {
+		if _, err := server.multiroom.Apply(context.Background(), command); err != nil {
+			t.Fatalf("prepare topology with %+v: %v", command, err)
+		}
+	}
+	result, err := server.multiroom.SwitchSpeakerGroup(context.Background(), client.ID())
+	if err != nil {
+		t.Fatalf("SwitchSpeakerGroup: %v", err)
+	}
+	if got := result.Snapshot.Speakers[client.ID()].GroupID; got != "a-single" {
+		t.Fatalf("first target = %q, want single group after current multi-client group", got)
+	}
+}
+
+func TestSwitchAndUnavailableRollbackHiddenStateWithFailedPersistence(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		run  func(*serverMultiroomCoordinator, string) error
+	}{
+		{name: "switch", run: func(coordinator *serverMultiroomCoordinator, speakerID string) error {
+			_, err := coordinator.SwitchSpeakerGroup(context.Background(), speakerID)
+			return err
+		}},
+		{name: "unavailable", run: func(coordinator *serverMultiroomCoordinator, speakerID string) error {
+			return coordinator.MarkSpeakerUnavailable(context.Background(), speakerID)
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server, err := NewServer(ServerConfig{
+				Source: NewTestTone(48000, 2), MultiroomStore: failingMultiroomStore{},
+				SourceFactory: func(context.Context, SourceSpec) (AudioSource, error) {
+					return NewTestTone(48000, 2), nil
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewServer: %v", err)
+			}
+			defer server.defaultRuntime.Close()
+			client := newRuntimeTestClient("speaker-a")
+			server.clients[client.ID()] = client
+			server.multiroom.connectClient(client)
+
+			if err := test.run(server.multiroom, client.ID()); err == nil {
+				t.Fatal("operation succeeded despite persistence failure")
+			}
+			snapshot, err := server.multiroom.Snapshot(context.Background())
+			if err != nil {
+				t.Fatalf("Snapshot: %v", err)
+			}
+			if _, exists := snapshot.Groups["solo:"+client.ID()]; exists {
+				t.Fatalf("failed operation left solo group behind: %+v", snapshot.Groups)
+			}
+			if _, exists := snapshot.PreviousGroups[client.ID()]; exists {
+				t.Fatalf("failed operation left previous group behind: %+v", snapshot.PreviousGroups)
+			}
+			if _, exists := snapshot.SwitchCycles[client.ID()]; exists {
+				t.Fatalf("failed operation left switch cycle behind: %+v", snapshot.SwitchCycles)
+			}
+		})
+	}
+}
+
+func TestConcurrentSwitchSpeakerGroupIsLinearizable(t *testing.T) {
+	server, err := NewServer(ServerConfig{
+		Source: NewTestTone(48000, 2),
+		SourceFactory: func(context.Context, SourceSpec) (AudioSource, error) {
+			return NewTestTone(48000, 2), nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer func() {
+		for _, runtime := range server.runtimes {
+			runtime.Close()
+		}
+	}()
+	client := newRuntimeTestClient("speaker-a")
+	server.clients[client.ID()] = client
+	runtime := server.multiroom.connectClient(client)
+	defaultID := runtime.group.ID()
+
+	errors := make(chan error, 2)
+	for range 2 {
+		go func() {
+			_, err := server.multiroom.SwitchSpeakerGroup(context.Background(), client.ID())
+			errors <- err
+		}()
+	}
+	for range 2 {
+		if err := <-errors; err != nil {
+			t.Fatalf("concurrent switch: %v", err)
+		}
+	}
+	snapshot, err := server.multiroom.Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	if got := snapshot.Speakers[client.ID()].GroupID; got != defaultID {
+		t.Fatalf("group after two serialized switches = %q, want %q", got, defaultID)
+	}
+}
+
+func TestSwitchControllerOnlyWithNoTargetReturnsInvalid(t *testing.T) {
+	server, err := NewServer(ServerConfig{Source: NewTestTone(48000, 2)})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer server.defaultRuntime.Close()
+	client := newRuntimeTestClient("controller-a")
+	client.roles = []string{"controller@v1"}
+	client.capabilities = nil
+	server.clients[client.ID()] = client
+	server.multiroom.connectClient(client)
+
+	if _, err := server.multiroom.SwitchSpeakerGroup(context.Background(), client.ID()); !errors.Is(err, ErrMultiroomInvalidCommand) {
+		t.Fatalf("SwitchSpeakerGroup error = %v, want ErrMultiroomInvalidCommand", err)
+	}
+	snapshot, err := server.multiroom.Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	if _, exists := snapshot.SwitchCycles[client.ID()]; exists {
+		t.Fatalf("failed no-op switch left cycle behind: %+v", snapshot.SwitchCycles)
+	}
+}
+
+func TestUnavailablePlayerMovesToSoloAndSwitchReturnsToPreviousGroup(t *testing.T) {
+	server, err := NewServer(ServerConfig{
+		Source: NewTestTone(48000, 2),
+		SourceFactory: func(context.Context, SourceSpec) (AudioSource, error) {
+			return NewTestTone(48000, 2), nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer server.defaultRuntime.Close()
+	client := newRuntimeTestClient("speaker-a")
+	server.clients[client.ID()] = client
+	runtime := server.multiroom.connectClient(client)
+	client.setGroupID(runtime.group.ID())
+	runtime.group.addClient(client)
+
+	if _, err := server.multiroom.Apply(context.Background(), MultiroomCommand{
+		Type:  MultiroomCommandCreateGroup,
+		Group: MultiroomGroupSpec{ID: "kitchen", Name: "Kitchen", PlaybackState: "playing"},
+	}); err != nil {
+		t.Fatalf("create kitchen: %v", err)
+	}
+	if _, err := server.multiroom.Apply(context.Background(), MultiroomCommand{
+		Type: MultiroomCommandReplaceMembers, GroupID: "kitchen", Members: []string{client.ID()},
+	}); err != nil {
+		t.Fatalf("move to kitchen: %v", err)
+	}
+	available := false
+	server.handleClientState(client, protocol.ClientStateMessage{
+		Available: &available,
+		Player:    &protocol.PlayerState{State: "synchronized", Volume: 42},
+	})
+	snapshot, err := server.Multiroom().Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("Snapshot unavailable: %v", err)
+	}
+	if got := snapshot.Speakers[client.ID()].GroupID; got != "solo:"+client.ID() {
+		t.Fatalf("unavailable group = %q, want solo", got)
+	}
+	if got := snapshot.Speakers[client.ID()].State; got != "external_source" {
+		t.Fatalf("unavailable state = %q, want external_source", got)
+	}
+	available = true
+	server.handleClientState(client, protocol.ClientStateMessage{Available: &available})
+	result, err := server.multiroom.SwitchSpeakerGroup(context.Background(), client.ID())
+	if err != nil {
+		t.Fatalf("switch to previous: %v", err)
+	}
+	if got := result.Snapshot.Speakers[client.ID()].GroupID; got != "kitchen" {
+		t.Fatalf("group after switch = %q, want previous kitchen", got)
 	}
 }
 

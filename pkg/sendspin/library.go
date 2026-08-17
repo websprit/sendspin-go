@@ -3,9 +3,12 @@
 package sendspin
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -34,6 +37,8 @@ type LibraryTrack struct {
 	URI          string `json:"uri"`
 	RelativePath string `json:"relative_path"`
 	Root         string `json:"root"`
+	ContentHash  string `json:"content_hash,omitempty"`
+	DuplicateOf  string `json:"duplicate_of,omitempty"`
 }
 
 type LibraryQuery struct {
@@ -58,10 +63,19 @@ type LibraryListResult struct {
 }
 
 type LibraryRefreshStats struct {
-	Total   int `json:"total"`
-	Indexed int `json:"indexed"`
-	Reused  int `json:"reused"`
-	Removed int `json:"removed"`
+	Total     int                   `json:"total"`
+	Indexed   int                   `json:"indexed"`
+	Reused    int                   `json:"reused"`
+	Removed   int                   `json:"removed"`
+	Added     int                   `json:"added"`
+	Updated   int                   `json:"updated"`
+	Unchanged int                   `json:"unchanged"`
+	Errors    []LibraryRefreshError `json:"errors"`
+}
+
+type LibraryRefreshError struct {
+	Path  string `json:"path"`
+	Error string `json:"error"`
 }
 
 type libraryIndexFile struct {
@@ -74,6 +88,7 @@ type libraryIndexEntry struct {
 	Key     string       `json:"key"`
 	Size    int64        `json:"size"`
 	MTimeNS int64        `json:"mtime_ns"`
+	SHA256  string       `json:"sha256,omitempty"`
 	Track   LibraryTrack `json:"track"`
 }
 
@@ -236,7 +251,7 @@ func (l *Library) Refresh() (LibraryRefreshStats, error) {
 
 func (l *Library) refresh(forceScan bool) (LibraryRefreshStats, error) {
 	if l == nil {
-		return LibraryRefreshStats{}, nil
+		return LibraryRefreshStats{Errors: []LibraryRefreshError{}}, nil
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -249,7 +264,7 @@ func (l *Library) refresh(forceScan bool) (LibraryRefreshStats, error) {
 			return LibraryRefreshStats{}, err
 		}
 		if unchanged {
-			return LibraryRefreshStats{Total: len(l.entries), Reused: len(l.entries)}, nil
+			return LibraryRefreshStats{Total: len(l.entries), Reused: len(l.entries), Unchanged: len(l.entries), Errors: []LibraryRefreshError{}}, nil
 		}
 	}
 	return l.scanLocked()
@@ -375,7 +390,7 @@ var errIndexChanged = fmt.Errorf("library index changed")
 func (l *Library) scanLocked() (LibraryRefreshStats, error) {
 	previous := l.entries
 	next := make(map[string]libraryIndexEntry)
-	stats := LibraryRefreshStats{}
+	stats := LibraryRefreshStats{Errors: []LibraryRefreshError{}}
 	for _, root := range l.roots {
 		rootEval, err := filepath.EvalSymlinks(root)
 		if err != nil {
@@ -410,10 +425,30 @@ func (l *Library) scanLocked() (LibraryRefreshStats, error) {
 			if cached, exists := previous[key]; exists && cached.Size == info.Size() && cached.MTimeNS == info.ModTime().UnixNano() {
 				next[key] = cached
 				stats.Reused++
+				stats.Unchanged++
+				return nil
+			}
+			if info.Size() == 0 {
+				stats.Errors = append(stats.Errors, LibraryRefreshError{Path: path, Error: "empty media file"})
+				return nil
+			}
+			if requiresFFmpegValidation(path) {
+				if err := validateFFmpegMedia(path); err != nil {
+					stats.Errors = append(stats.Errors, LibraryRefreshError{Path: path, Error: err.Error()})
+					return nil
+				}
+			}
+			contentHash, err := fileSHA256(path)
+			if err != nil {
+				stats.Errors = append(stats.Errors, LibraryRefreshError{Path: path, Error: err.Error()})
 				return nil
 			}
 			title := strings.TrimSuffix(filepath.Base(rel), filepath.Ext(rel))
-			tags, _ := metadata.Read(path)
+			tags, err := metadata.Read(path)
+			if err != nil {
+				stats.Errors = append(stats.Errors, LibraryRefreshError{Path: path, Error: err.Error()})
+				return nil
+			}
 			tags = metadata.MergeArtwork(metadata.ApplyFallback(tags, path), path)
 			if strings.TrimSpace(tags.Title) != "" {
 				title = tags.Title
@@ -433,14 +468,20 @@ func (l *Library) scanLocked() (LibraryRefreshStats, error) {
 			if tags.Artwork != nil {
 				track.ArtworkURL = "/api/v1/library/tracks/" + track.ID + "/artwork"
 			}
-			next[key] = libraryIndexEntry{Key: key, Size: info.Size(), MTimeNS: info.ModTime().UnixNano(), Track: track}
+			next[key] = libraryIndexEntry{Key: key, Size: info.Size(), MTimeNS: info.ModTime().UnixNano(), SHA256: contentHash, Track: track}
 			stats.Indexed++
+			if _, existed := previous[key]; existed {
+				stats.Updated++
+			} else {
+				stats.Added++
+			}
 			return nil
 		})
 		if err != nil {
 			return LibraryRefreshStats{}, err
 		}
 	}
+	markDuplicateTracks(next)
 	for key := range previous {
 		if _, exists := next[key]; !exists {
 			stats.Removed++
@@ -453,6 +494,31 @@ func (l *Library) scanLocked() (LibraryRefreshStats, error) {
 		return LibraryRefreshStats{}, err
 	}
 	return stats, nil
+}
+
+func requiresFFmpegValidation(path string) bool {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".m4a", ".aac", ".alac", ".ogg", ".opus":
+		return true
+	default:
+		return false
+	}
+}
+
+func validateFFmpegMedia(path string) error {
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		return fmt.Errorf("ffmpeg is required to validate %s: %w", filepath.Ext(path), err)
+	}
+	cmd := exec.Command(ffmpeg, "-v", "error", "-i", path, "-map", "0:a:0", "-frames:a", "1", "-f", "null", "-")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		message := strings.TrimSpace(string(output))
+		if message == "" {
+			message = err.Error()
+		}
+		return fmt.Errorf("invalid media: %s", message)
+	}
+	return nil
 }
 
 func (l *Library) pathAllowed(rootEval, path string, entry os.DirEntry) bool {
@@ -522,7 +588,69 @@ func uniqueSortedFacet(tracks []LibraryTrack, value func(LibraryTrack) string) [
 
 func isLibraryMediaPath(path string) bool {
 	ext := strings.ToLower(filepath.Ext(path))
-	return ext == ".mp3" || ext == ".flac" || ext == ".wav"
+	switch ext {
+	case ".mp3", ".flac", ".wav", ".m4a", ".aac", ".alac", ".ogg", ".opus":
+		return true
+	default:
+		return false
+	}
+}
+
+func fileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	hash := sha256.New()
+	if _, err := io.Copy(hash, f); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", hash.Sum(nil)), nil
+}
+
+func markDuplicateTracks(entries map[string]libraryIndexEntry) {
+	keys := make([]string, 0, len(entries))
+	for key := range entries {
+		keys = append(keys, key)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		left := entries[keys[i]].Track
+		right := entries[keys[j]].Track
+		if leftRank, rightRank := duplicateCanonicalRank(left.RelativePath), duplicateCanonicalRank(right.RelativePath); leftRank != rightRank {
+			return leftRank < rightRank
+		}
+		if left.Root != right.Root {
+			return left.Root < right.Root
+		}
+		if len(left.RelativePath) != len(right.RelativePath) {
+			return len(left.RelativePath) < len(right.RelativePath)
+		}
+		return left.RelativePath < right.RelativePath
+	})
+	firstByHash := make(map[string]string, len(keys))
+	for _, key := range keys {
+		entry := entries[key]
+		entry.Track.ContentHash = entry.SHA256
+		entry.Track.DuplicateOf = ""
+		if entry.SHA256 != "" {
+			if firstID, exists := firstByHash[entry.SHA256]; exists {
+				entry.Track.DuplicateOf = firstID
+			} else {
+				firstByHash[entry.SHA256] = entry.Track.ID
+			}
+		}
+		entries[key] = entry
+	}
+}
+
+func duplicateCanonicalRank(path string) int {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".mp3", ".flac", ".wav":
+		return 0
+	default:
+		return 1
+	}
 }
 
 func libraryRelativePath(rootEval, path string) (string, bool) {

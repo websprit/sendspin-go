@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"sort"
 	"strings"
 	"sync"
 
@@ -26,6 +27,194 @@ type serverMultiroomCoordinator struct {
 	state         *multiroomCoordinator
 	sourceFactory SourceFactory
 	store         MultiroomStore
+}
+
+func (m *serverMultiroomCoordinator) SwitchSpeakerGroup(ctx context.Context, speakerID string) (MultiroomResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	speakerID = strings.TrimSpace(speakerID)
+	snapshot, err := m.state.Snapshot(ctx)
+	if err != nil {
+		return MultiroomResult{}, err
+	}
+	speaker, exists := snapshot.Speakers[speakerID]
+	if !exists {
+		return MultiroomResult{}, fmt.Errorf("%w: speaker %q", ErrMultiroomNotFound, speakerID)
+	}
+	if !speaker.Online {
+		return MultiroomResult{}, ErrSpeakerControlOffline
+	}
+	isPlayer := speakerHasRole(speaker, "player")
+
+	multi := make([]string, 0)
+	single := make([]string, 0)
+	for groupID, group := range snapshot.Groups {
+		if group.PlaybackState != "playing" || strings.HasPrefix(groupID, "solo:") {
+			continue
+		}
+		if len(group.Members) == 0 && groupID != speaker.GroupID {
+			continue
+		}
+		if !isPlayer && len(group.Members) == 1 && group.Members[0] == speakerID {
+			continue
+		}
+		if len(group.Members) > 1 {
+			multi = append(multi, groupID)
+		} else {
+			single = append(single, groupID)
+		}
+	}
+	sort.Strings(multi)
+	sort.Strings(single)
+	order := append(multi, single...)
+	soloID := "solo:" + speakerID
+	if isPlayer {
+		order = append(order, soloID)
+	}
+	if len(order) == 0 {
+		return MultiroomResult{}, fmt.Errorf("%w: no playing group is available", ErrMultiroomInvalidCommand)
+	}
+	targetID := ""
+	signature := switchCycleSignature(snapshot, speakerID)
+	m.state.mu.Lock()
+	oldPrevious, hadPrevious := m.state.previousGroups[speakerID]
+	oldCycle, hadCycle := m.state.switchCycles[speakerID]
+	previousID := m.state.previousGroups[speakerID]
+	if strings.HasPrefix(speaker.GroupID, "solo:") {
+		if previous, ok := snapshot.Groups[previousID]; ok && previousID != speaker.GroupID && previous.PlaybackState == "playing" {
+			targetID = previousID
+			delete(m.state.previousGroups, speakerID)
+			delete(m.state.switchCycles, speakerID)
+		}
+	}
+	cycle, cycleExists := m.state.switchCycles[speakerID]
+	if targetID == "" {
+		if !cycleExists || cycle.Signature != signature {
+			cycle = SwitchCycleState{Signature: signature, Groups: append([]string(nil), order...)}
+			currentIndex := -1
+			for i, groupID := range order {
+				if groupID == speaker.GroupID {
+					currentIndex = i
+					break
+				}
+			}
+			cycle.Next = (currentIndex + 1) % len(order)
+		}
+		targetID = cycle.Groups[cycle.Next%len(cycle.Groups)]
+		cycle.Next = (cycle.Next + 1) % len(cycle.Groups)
+		m.state.switchCycles[speakerID] = cycle
+	}
+	m.state.mu.Unlock()
+	restoreHiddenState := func() {
+		m.state.mu.Lock()
+		defer m.state.mu.Unlock()
+		if hadPrevious {
+			m.state.previousGroups[speakerID] = oldPrevious
+		} else {
+			delete(m.state.previousGroups, speakerID)
+		}
+		if hadCycle {
+			m.state.switchCycles[speakerID] = oldCycle
+		} else {
+			delete(m.state.switchCycles, speakerID)
+		}
+	}
+	if targetID == speaker.GroupID {
+		return MultiroomResult{Revision: snapshot.Revision, Snapshot: snapshot}, nil
+	}
+
+	target := snapshot.Groups[targetID]
+	members := append([]string(nil), target.Members...)
+	if targetID == soloID {
+		members = []string{speakerID}
+	} else {
+		found := false
+		for _, member := range members {
+			found = found || member == speakerID
+		}
+		if !found {
+			members = append(members, speakerID)
+		}
+	}
+	current := snapshot.Groups[speaker.GroupID]
+	result, err := m.applyLocked(ctx, MultiroomCommand{
+		Type: multiroomCommandEnsureMembers, GroupID: targetID, Members: members,
+		Group: MultiroomGroupSpec{
+			ID: targetID, Name: speaker.Name + " Solo", Source: current.Source,
+			Playlist: clonePlaylist(current.Playlist), PlaybackState: "playing",
+			Volume: speaker.Volume, Muted: speaker.Muted,
+		},
+	})
+	if err != nil {
+		restoreHiddenState()
+	}
+	return result, err
+}
+
+func switchCycleSignature(snapshot MultiroomSnapshot, speakerID string) string {
+	groupIDs := make([]string, 0, len(snapshot.Groups))
+	for groupID := range snapshot.Groups {
+		if !strings.HasPrefix(groupID, "solo:") {
+			groupIDs = append(groupIDs, groupID)
+		}
+	}
+	sort.Strings(groupIDs)
+	var signature strings.Builder
+	for _, groupID := range groupIDs {
+		group := snapshot.Groups[groupID]
+		signature.WriteString(groupID)
+		signature.WriteByte('=')
+		signature.WriteString(group.PlaybackState)
+		signature.WriteByte(':')
+		for _, member := range group.Members {
+			if member != speakerID {
+				signature.WriteString(member)
+				signature.WriteByte(',')
+			}
+		}
+		signature.WriteByte(';')
+	}
+	return signature.String()
+}
+
+func (m *serverMultiroomCoordinator) MarkSpeakerUnavailable(ctx context.Context, speakerID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	snapshot, err := m.state.Snapshot(ctx)
+	if err != nil {
+		return err
+	}
+	speaker, exists := snapshot.Speakers[speakerID]
+	if !exists || !speakerHasRole(speaker, "player") {
+		return nil
+	}
+	soloID := "solo:" + speakerID
+	if speaker.GroupID == soloID {
+		return nil
+	}
+	m.state.mu.Lock()
+	oldPrevious, hadPrevious := m.state.previousGroups[speakerID]
+	m.state.previousGroups[speakerID] = speaker.GroupID
+	m.state.mu.Unlock()
+	current := snapshot.Groups[speaker.GroupID]
+	_, err = m.applyLocked(ctx, MultiroomCommand{
+		Type: multiroomCommandEnsureMembers, GroupID: soloID, Members: []string{speakerID},
+		Group: MultiroomGroupSpec{
+			ID: soloID, Name: speaker.Name + " Solo", Source: current.Source,
+			Playlist: clonePlaylist(current.Playlist), PlaybackState: "playing",
+			Volume: speaker.Volume, Muted: speaker.Muted,
+		},
+	})
+	if err != nil {
+		m.state.mu.Lock()
+		if hadPrevious {
+			m.state.previousGroups[speakerID] = oldPrevious
+		} else {
+			delete(m.state.previousGroups, speakerID)
+		}
+		m.state.mu.Unlock()
+	}
+	return err
 }
 
 func (m *serverMultiroomCoordinator) Snapshot(ctx context.Context) (MultiroomSnapshot, error) {
@@ -54,6 +243,63 @@ func (m *serverMultiroomCoordinator) Subscribe(ctx context.Context, afterRevisio
 }
 
 func (m *serverMultiroomCoordinator) SendSpeakerCommand(ctx context.Context, speakerID string, command protocol.PlayerCommand) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	before, err := m.state.Snapshot(ctx)
+	if err != nil {
+		return err
+	}
+	if err := m.sendSpeakerCommandLocked(ctx, speakerID, command); err != nil {
+		return err
+	}
+	if err := m.reflectSpeakerCommandsLocked(ctx, map[string]protocol.PlayerCommand{speakerID: command}); err != nil {
+		m.compensateSpeakerCommands(context.WithoutCancel(ctx), before, map[string]protocol.PlayerCommand{speakerID: command})
+		return err
+	}
+	return nil
+}
+
+func (m *serverMultiroomCoordinator) SendGroupSpeakerCommand(ctx context.Context, groupID string, command protocol.PlayerCommand) (GroupSpeakerControlResult, uint64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	snapshot, err := m.state.Snapshot(ctx)
+	if err != nil {
+		return GroupSpeakerControlResult{}, 0, err
+	}
+	group, exists := snapshot.Groups[groupID]
+	if !exists {
+		return GroupSpeakerControlResult{}, snapshot.Revision, fmt.Errorf("%w: group %q", ErrMultiroomNotFound, groupID)
+	}
+	result := GroupSpeakerControlResult{GroupID: groupID, Command: command, Targets: []string{}, Failures: []SpeakerControlFailure{}}
+	succeeded := make(map[string]protocol.PlayerCommand)
+	for _, speakerID := range group.Members {
+		speaker, exists := snapshot.Speakers[speakerID]
+		if exists && !speakerHasRole(speaker, "player") {
+			continue
+		}
+		if !exists || !speaker.Online {
+			result.Failures = append(result.Failures, SpeakerControlFailure{SpeakerID: speakerID, Code: "speaker_offline", Message: fmt.Sprintf("speaker %q is offline", speakerID)})
+			continue
+		}
+		if err := m.sendSpeakerCommandLocked(ctx, speakerID, command); err != nil {
+			result.Failures = append(result.Failures, speakerControlFailure(speakerID, err))
+			continue
+		}
+		succeeded[speakerID] = command
+		result.Targets = append(result.Targets, speakerID)
+	}
+	if err := m.reflectSpeakerCommandsLocked(ctx, succeeded); err != nil {
+		m.compensateSpeakerCommands(context.WithoutCancel(ctx), snapshot, succeeded)
+		return GroupSpeakerControlResult{}, snapshot.Revision, err
+	}
+	updated, err := m.state.Snapshot(ctx)
+	if err != nil {
+		return GroupSpeakerControlResult{}, snapshot.Revision, err
+	}
+	return result, updated.Revision, nil
+}
+
+func (m *serverMultiroomCoordinator) sendSpeakerCommandLocked(ctx context.Context, speakerID string, command protocol.PlayerCommand) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -70,9 +316,94 @@ func (m *serverMultiroomCoordinator) SendSpeakerCommand(ctx context.Context, spe
 	return client.Send("server/command", protocol.ServerCommandMessage{Player: &command})
 }
 
+func (m *serverMultiroomCoordinator) reflectSpeakerCommandsLocked(ctx context.Context, commands map[string]protocol.PlayerCommand) error {
+	if len(commands) == 0 {
+		return nil
+	}
+	m.state.mu.Lock()
+	defer m.state.mu.Unlock()
+	beforeSpeakers := make(map[string]MultiroomSpeakerSnapshot, len(commands))
+	beforeGroups := make(map[string]multiroomGroupState)
+	touchedGroups := make(map[string]struct{})
+	for speakerID, command := range commands {
+		speaker, exists := m.state.speakers[speakerID]
+		if !exists {
+			return ErrSpeakerControlOffline
+		}
+		beforeSpeakers[speakerID] = speaker
+		if _, captured := beforeGroups[speaker.GroupID]; !captured {
+			beforeGroups[speaker.GroupID] = m.state.groups[speaker.GroupID]
+		}
+		switch command.Command {
+		case "volume":
+			speaker.Volume = clampInt(command.Volume, 0, 100)
+		case "mute":
+			speaker.Muted = command.Mute
+		case "set_static_delay":
+			speaker.StaticDelayMS = command.StaticDelayMS
+		default:
+			continue
+		}
+		m.state.speakers[speakerID] = speaker
+		touchedGroups[speaker.GroupID] = struct{}{}
+	}
+	groupID := ""
+	for touchedGroupID := range touchedGroups {
+		m.state.refreshGroupControlsLocked(touchedGroupID)
+		if groupID == "" {
+			groupID = touchedGroupID
+		}
+	}
+	snapshot := m.state.snapshotLocked()
+	snapshot.Revision = m.state.revision + 1
+	if m.store != nil {
+		if err := m.store.Save(ctx, snapshot); err != nil {
+			for speakerID, speaker := range beforeSpeakers {
+				m.state.speakers[speakerID] = speaker
+			}
+			for beforeGroupID, group := range beforeGroups {
+				m.state.groups[beforeGroupID] = group
+			}
+			return fmt.Errorf("persist multiroom state: %w", err)
+		}
+	}
+	m.state.revision = snapshot.Revision
+	event := MultiroomEvent{Revision: snapshot.Revision, Type: MultiroomEventSpeakerUpdated, GroupID: groupID, Snapshot: snapshot}
+	m.state.appendHistoryLocked(event)
+	m.state.publishLocked(event)
+	return nil
+}
+
+func (m *serverMultiroomCoordinator) compensateSpeakerCommands(ctx context.Context, before MultiroomSnapshot, commands map[string]protocol.PlayerCommand) {
+	for speakerID, command := range commands {
+		speaker, exists := before.Speakers[speakerID]
+		if !exists {
+			continue
+		}
+		compensation := protocol.PlayerCommand{Command: command.Command}
+		switch command.Command {
+		case "volume":
+			compensation.Volume = speaker.Volume
+		case "mute":
+			compensation.Mute = speaker.Muted
+		case "set_static_delay":
+			compensation.StaticDelayMS = speaker.StaticDelayMS
+		default:
+			continue
+		}
+		if err := m.sendSpeakerCommandLocked(ctx, speakerID, compensation); err != nil {
+			log.Printf("Compensating %s command to %s failed: %v", command.Command, speakerID, err)
+		}
+	}
+}
+
 func (m *serverMultiroomCoordinator) Apply(ctx context.Context, cmd MultiroomCommand) (MultiroomResult, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.applyLocked(ctx, cmd)
+}
+
+func (m *serverMultiroomCoordinator) applyLocked(ctx context.Context, cmd MultiroomCommand) (MultiroomResult, error) {
 	cmd.IdempotencyKey = strings.TrimSpace(cmd.IdempotencyKey)
 	if cmd.IdempotencyKey != "" {
 		m.state.mu.Lock()
@@ -106,6 +437,10 @@ func (m *serverMultiroomCoordinator) Apply(ctx context.Context, cmd MultiroomCom
 			target = 0
 		}
 		cmd.ResolvedPositionMS = &target
+	}
+	before, err := m.state.Snapshot(ctx)
+	if err != nil {
+		return MultiroomResult{}, err
 	}
 	candidate, err := m.preview(ctx, cmd)
 	if err != nil {
@@ -215,8 +550,13 @@ func (m *serverMultiroomCoordinator) Apply(ctx context.Context, cmd MultiroomCom
 	if err := m.validateReconcile(candidate.Snapshot, preparedGroupID, prepared); err != nil {
 		return MultiroomResult{}, err
 	}
+	dispatched, err := m.dispatchGroupSpeakerControls(context.WithoutCancel(ctx), cmd, candidate.Snapshot, before)
+	if err != nil {
+		return MultiroomResult{}, err
+	}
 	if m.store != nil {
 		if err := m.store.Save(ctx, candidate.Snapshot); err != nil {
+			m.compensateGroupSpeakerControls(context.WithoutCancel(ctx), cmd, before, dispatched)
 			return MultiroomResult{}, fmt.Errorf("persist multiroom state: %w", err)
 		}
 	}
@@ -234,6 +574,7 @@ func (m *serverMultiroomCoordinator) Apply(ctx context.Context, cmd MultiroomCom
 	}
 	result, err := m.state.Apply(context.WithoutCancel(ctx), cmd)
 	if err != nil {
+		m.compensateGroupSpeakerControls(context.WithoutCancel(ctx), cmd, before, dispatched)
 		return MultiroomResult{}, err
 	}
 	m.syncPreloads(context.WithoutCancel(ctx), candidate.Snapshot)
@@ -241,10 +582,7 @@ func (m *serverMultiroomCoordinator) Apply(ctx context.Context, cmd MultiroomCom
 }
 
 func clientSupportsPlayerCommand(client *ServerClient, command string) bool {
-	if client.capabilities == nil {
-		return false
-	}
-	for _, supported := range client.capabilities.SupportedCommands {
+	for _, supported := range client.SupportedCommands() {
 		if supported == command {
 			return true
 		}
@@ -261,6 +599,71 @@ func (m *serverMultiroomCoordinator) validateReconcile(snapshot MultiroomSnapsho
 		}
 	}
 	return nil
+}
+
+func (m *serverMultiroomCoordinator) dispatchGroupSpeakerControls(ctx context.Context, cmd MultiroomCommand, snapshot, before MultiroomSnapshot) ([]string, error) {
+	groupID := strings.TrimSpace(cmd.GroupID)
+	group, ok := snapshot.Groups[groupID]
+	if !ok {
+		return nil, nil
+	}
+	var commandName string
+	switch cmd.Control {
+	case PlaybackControlVolume, PlaybackControlVolumeRel:
+		commandName = "volume"
+	case PlaybackControlMute, PlaybackControlUnmute, PlaybackControlToggleMute:
+		commandName = "mute"
+	default:
+		return nil, nil
+	}
+	targets := make([]string, 0, len(group.Members))
+	for _, speakerID := range group.Members {
+		speaker, exists := snapshot.Speakers[speakerID]
+		if !exists || !speakerHasRole(speaker, "player") {
+			continue
+		}
+		m.server.clientsMu.RLock()
+		client := m.server.clients[speakerID]
+		m.server.clientsMu.RUnlock()
+		if client == nil || !client.HasRole("player") {
+			return nil, fmt.Errorf("group %s speaker %s: %w", groupID, speakerID, ErrSpeakerControlOffline)
+		}
+		if !clientSupportsPlayerCommand(client, commandName) {
+			return nil, fmt.Errorf("group %s speaker %s: %w", groupID, speakerID, ErrSpeakerControlUnsupported)
+		}
+		targets = append(targets, speakerID)
+	}
+	dispatched := make([]string, 0, len(targets))
+	for _, speakerID := range targets {
+		speaker := snapshot.Speakers[speakerID]
+		command := protocol.PlayerCommand{Command: commandName, Volume: speaker.Volume, Mute: speaker.Muted}
+		if err := m.sendSpeakerCommandLocked(ctx, speakerID, command); err != nil {
+			m.compensateGroupSpeakerControls(context.WithoutCancel(ctx), cmd, before, dispatched)
+			return nil, fmt.Errorf("group %s speaker %s: %w", groupID, speakerID, err)
+		}
+		dispatched = append(dispatched, speakerID)
+	}
+	return dispatched, nil
+}
+
+func (m *serverMultiroomCoordinator) compensateGroupSpeakerControls(ctx context.Context, cmd MultiroomCommand, before MultiroomSnapshot, speakerIDs []string) {
+	commandName := ""
+	switch cmd.Control {
+	case PlaybackControlVolume, PlaybackControlVolumeRel:
+		commandName = "volume"
+	case PlaybackControlMute, PlaybackControlUnmute, PlaybackControlToggleMute:
+		commandName = "mute"
+	}
+	for _, speakerID := range speakerIDs {
+		speaker, exists := before.Speakers[speakerID]
+		if !exists || commandName == "" {
+			continue
+		}
+		command := protocol.PlayerCommand{Command: commandName, Volume: speaker.Volume, Mute: speaker.Muted}
+		if err := m.sendSpeakerCommandLocked(ctx, speakerID, command); err != nil {
+			log.Printf("Compensating %s command to %s failed: %v", commandName, speakerID, err)
+		}
+	}
 }
 
 func (m *serverMultiroomCoordinator) preview(ctx context.Context, cmd MultiroomCommand) (MultiroomResult, error) {
@@ -362,9 +765,12 @@ func (m *serverMultiroomCoordinator) reconcile(snapshot MultiroomSnapshot, prepa
 		runtime.mu.Unlock()
 		runtime.setDSP(spec.DSP)
 		runtime.group.SetPlaybackState(spec.PlaybackState)
-		if controller, ok := runtime.group.GetRole("controller").(*ControllerGroupRole); ok && spec.Playlist != nil {
-			controller.SetRepeat(spec.Playlist.Repeat)
-			controller.SetShuffle(spec.Playlist.Shuffle)
+		if controller, ok := runtime.group.GetRole("controller").(*ControllerGroupRole); ok {
+			controller.SetTransportState(spec.Volume, spec.Muted, spec.PositionMS, 0)
+			if spec.Playlist != nil {
+				controller.SetRepeat(spec.Playlist.Repeat)
+				controller.SetShuffle(spec.Playlist.Shuffle)
+			}
 		}
 	}
 
@@ -424,9 +830,11 @@ func (m *serverMultiroomCoordinator) connectClient(client *ServerClient) *groupR
 	}
 	speaker.ID = client.ID()
 	speaker.Name = client.Name()
+	speaker.Roles = client.Roles()
 	speaker.GroupID = groupID
 	speaker.Online = true
 	speaker.State = client.State()
+	speaker.Roles = client.Roles()
 	speaker.Volume = client.Volume()
 	speaker.Muted = client.Muted()
 	speaker.Codec = client.Codec()
@@ -437,6 +845,7 @@ func (m *serverMultiroomCoordinator) connectClient(client *ServerClient) *groupR
 	group := m.state.groups[groupID]
 	group.Members[client.ID()] = struct{}{}
 	m.state.groups[groupID] = group
+	m.state.refreshGroupControlsLocked(groupID)
 	m.state.recordEventLocked(MultiroomEventTopologyChanged, groupID)
 	m.state.mu.Unlock()
 
@@ -479,5 +888,6 @@ func (m *serverMultiroomCoordinator) clientStateChanged(client *ServerClient) {
 	speaker.BufferCapacityBytes = client.BufferCapacityBytes()
 	speaker.SupportedCommands = client.SupportedCommands()
 	m.state.speakers[client.ID()] = speaker
+	m.state.refreshGroupControlsLocked(speaker.GroupID)
 	m.state.recordEventLocked(MultiroomEventSpeakerUpdated, speaker.GroupID)
 }

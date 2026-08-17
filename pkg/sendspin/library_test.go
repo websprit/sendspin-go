@@ -56,7 +56,7 @@ library_index: "/var/lib/sendspin/library-index.json"
 
 func TestLibraryScanTracksFindsMediaAndRejectsSymlinkEscape(t *testing.T) {
 	root := t.TempDir()
-	mustWriteFile(t, filepath.Join(root, "Albums", "Kind Of Blue.FLAC"))
+	writeMinimalFLAC(t, filepath.Join(root, "Albums", "Kind Of Blue.FLAC"), map[string]string{}, "", nil)
 	mustWriteFile(t, filepath.Join(root, "loose.mp3"))
 	mustWriteFile(t, filepath.Join(root, "ignore.txt"))
 	outside := t.TempDir()
@@ -104,23 +104,34 @@ func TestLibraryScanTracksFindsMediaAndRejectsSymlinkEscape(t *testing.T) {
 	}
 }
 
-func TestLibraryScanAndControlAPIIncludeWAVButNotUnsupportedLocalFormats(t *testing.T) {
+func TestLibraryScanReportsInvalidFFmpegLocalFormatsWithoutHidingValidWAV(t *testing.T) {
 	root := t.TempDir()
 	writeLibraryWAV(t, filepath.Join(root, "Tape", "Room Tone.wav"), 44100, 2, 16, []int32{0, 0, 1, -1})
-	mustWriteFile(t, filepath.Join(root, "Tape", "skip.aac"))
-	mustWriteFile(t, filepath.Join(root, "Tape", "skip.m4a"))
-	mustWriteFile(t, filepath.Join(root, "Tape", "skip.ogg"))
+	for _, name := range []string{"Voice.aac", "Apple.m4a", "Lossless.alac", "Vorbis.ogg", "Opus.opus"} {
+		mustWriteFile(t, filepath.Join(root, "Tape", name))
+	}
 
 	library := NewLibrary([]string{root})
+	stats, err := library.Refresh()
+	if err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	if stats.Total != 1 || len(stats.Errors) != 5 {
+		t.Fatalf("refresh stats = %+v, want valid WAV and five invalid ffmpeg formats", stats)
+	}
 	tracks, err := library.Tracks("")
 	if err != nil {
 		t.Fatalf("tracks: %v", err)
 	}
 	if len(tracks) != 1 {
-		t.Fatalf("tracks = %+v, want only wav", tracks)
+		t.Fatalf("tracks = %+v, want only valid WAV", tracks)
 	}
-	if tracks[0].RelativePath != "Tape/Room Tone.wav" || tracks[0].Title != "Room Tone" {
-		t.Fatalf("wav fallback track = %+v", tracks[0])
+	got := make(map[string]LibraryTrack, len(tracks))
+	for _, track := range tracks {
+		got[track.RelativePath] = track
+	}
+	if got["Tape/Room Tone.wav"].Title != "Room Tone" {
+		t.Fatalf("wav fallback track = %+v", got["Tape/Room Tone.wav"])
 	}
 
 	mux := http.NewServeMux()
@@ -135,6 +146,21 @@ func TestLibraryScanAndControlAPIIncludeWAVButNotUnsupportedLocalFormats(t *test
 	}
 	if body.Total != 1 || len(body.Tracks) != 1 || body.Tracks[0].URI == "" || body.Tracks[0].Title != "Room Tone" {
 		t.Fatalf("api body = %+v", body)
+	}
+}
+
+func TestLibraryRefreshReportsMalformedMP3(t *testing.T) {
+	root := t.TempDir()
+	bad := filepath.Join(root, "broken.mp3")
+	if err := os.WriteFile(bad, []byte("not an mp3"), 0o600); err != nil {
+		t.Fatalf("write malformed mp3: %v", err)
+	}
+	stats, err := NewLibrary([]string{root}).Refresh()
+	if err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	if stats.Total != 0 || len(stats.Errors) != 1 || filepath.Base(stats.Errors[0].Path) != "broken.mp3" {
+		t.Fatalf("refresh stats = %+v", stats)
 	}
 }
 
@@ -408,10 +434,13 @@ func TestLibraryRefreshReportsIndexedReusedAndRemoved(t *testing.T) {
 	if initial.Total != 2 || initial.Indexed != 2 || initial.Reused != 0 || initial.Removed != 0 {
 		t.Fatalf("initial stats = %+v", initial)
 	}
+	if initial.Added != 2 || initial.Updated != 0 || initial.Unchanged != 0 || len(initial.Errors) != 0 {
+		t.Fatalf("initial incremental stats = %+v", initial)
+	}
 	if err := os.Remove(two); err != nil {
 		t.Fatalf("remove: %v", err)
 	}
-	if err := os.WriteFile(one, []byte("changed audio"), 0o600); err != nil {
+	if err := os.WriteFile(one, append(testMP3Frame(), testMP3Frame()...), 0o600); err != nil {
 		t.Fatalf("change: %v", err)
 	}
 	updated, err := library.Refresh()
@@ -420,6 +449,60 @@ func TestLibraryRefreshReportsIndexedReusedAndRemoved(t *testing.T) {
 	}
 	if updated.Total != 1 || updated.Indexed != 1 || updated.Reused != 0 || updated.Removed != 1 {
 		t.Fatalf("updated stats = %+v", updated)
+	}
+	if updated.Added != 0 || updated.Updated != 1 || updated.Unchanged != 0 || len(updated.Errors) != 0 {
+		t.Fatalf("updated incremental stats = %+v", updated)
+	}
+}
+
+func TestLibraryRefreshReusesUnchangedMarksDuplicatesAndSkipsDamagedMedia(t *testing.T) {
+	root := t.TempDir()
+	original := filepath.Join(root, "one.mp3")
+	duplicate := filepath.Join(root, "z-copy.mp3")
+	changed := filepath.Join(root, "changed.mp3")
+	damaged := filepath.Join(root, "empty.m4a")
+	mustWriteFile(t, original)
+	mustWriteFile(t, duplicate)
+	mustWriteFile(t, changed)
+	if err := os.WriteFile(damaged, nil, 0o600); err != nil {
+		t.Fatalf("write damaged: %v", err)
+	}
+	library := NewLibrary([]string{root})
+
+	initial, err := library.Refresh()
+	if err != nil {
+		t.Fatalf("initial refresh: %v", err)
+	}
+	if initial.Total != 3 || initial.Added != 3 || len(initial.Errors) != 1 {
+		t.Fatalf("initial stats = %+v, want three indexed and one damaged error", initial)
+	}
+	if filepath.Base(initial.Errors[0].Path) != filepath.Base(damaged) || initial.Errors[0].Error == "" {
+		t.Fatalf("damaged media error = %+v", initial.Errors[0])
+	}
+	first, err := library.Tracks("")
+	if err != nil {
+		t.Fatalf("tracks: %v", err)
+	}
+	if len(first) != 3 {
+		t.Fatalf("tracks = %+v, want damaged media skipped", first)
+	}
+	byRel := libraryTracksByRelativePath(first)
+	if len(byRel["one.mp3"].ContentHash) != 64 || byRel["z-copy.mp3"].ContentHash != byRel["one.mp3"].ContentHash {
+		t.Fatalf("content hashes = original %q duplicate %q", byRel["one.mp3"].ContentHash, byRel["z-copy.mp3"].ContentHash)
+	}
+	if byRel["z-copy.mp3"].DuplicateOf != byRel["one.mp3"].ID {
+		t.Fatalf("duplicate marker = %+v, original = %+v", byRel["z-copy.mp3"], byRel["one.mp3"])
+	}
+
+	if err := os.WriteFile(changed, append(testMP3Frame(), testMP3Frame()...), 0o600); err != nil {
+		t.Fatalf("change: %v", err)
+	}
+	next, err := library.Refresh()
+	if err != nil {
+		t.Fatalf("second refresh: %v", err)
+	}
+	if next.Total != 3 || next.Added != 0 || next.Updated != 1 || next.Unchanged != 2 || next.Removed != 0 || len(next.Errors) != 1 {
+		t.Fatalf("second stats = %+v, want incremental reuse with recurring damaged-media error", next)
 	}
 }
 
@@ -551,7 +634,11 @@ func mustWriteFile(t *testing.T, path string) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
-	if err := os.WriteFile(path, []byte("audio"), 0o600); err != nil {
+	data := []byte("audio")
+	if strings.EqualFold(filepath.Ext(path), ".mp3") {
+		data = testMP3Frame()
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatalf("write: %v", err)
 	}
 }
@@ -575,13 +662,19 @@ func writeTaggedMP3(t *testing.T, path string, text map[string]string, artworkMI
 	out.Write([]byte{4, 0, 0})
 	out.Write(syncsafe(uint32(frames.Len())))
 	out.Write(frames.Bytes())
-	out.Write([]byte("not real audio"))
+	out.Write(testMP3Frame())
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
 	if err := os.WriteFile(path, out.Bytes(), 0o600); err != nil {
 		t.Fatalf("write mp3: %v", err)
 	}
+}
+
+func testMP3Frame() []byte {
+	frame := make([]byte, 417)
+	copy(frame, []byte{0xff, 0xfb, 0x90, 0x64})
+	return frame
 }
 
 func writeID3Frame(t *testing.T, out *bytes.Buffer, id string, payload []byte) {
@@ -706,4 +799,12 @@ func writeLibraryWAV(t *testing.T, path string, sampleRate uint32, channels, bit
 	if err := os.WriteFile(path, out.Bytes(), 0o600); err != nil {
 		t.Fatalf("write wav: %v", err)
 	}
+}
+
+func libraryTracksByRelativePath(tracks []LibraryTrack) map[string]LibraryTrack {
+	byRel := make(map[string]LibraryTrack, len(tracks))
+	for _, track := range tracks {
+		byRel[track.RelativePath] = track
+	}
+	return byRel
 }

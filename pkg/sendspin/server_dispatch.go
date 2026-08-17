@@ -3,8 +3,10 @@
 package sendspin
 
 import (
+	"context"
 	"encoding/json"
 	"log"
+	"strings"
 
 	"github.com/Sendspin/sendspin-go/pkg/protocol"
 )
@@ -106,6 +108,50 @@ func (s *Server) handleClientState(c *ServerClient, payload interface{}) {
 		})
 		s.multiroom.clientStateChanged(c)
 	}
+
+	available := stateMsg.Available
+	if available == nil && stateMsg.Player != nil && stateMsg.Player.State == "external_source" {
+		legacyUnavailable := false
+		available = &legacyUnavailable
+	}
+	if available != nil {
+		wasAvailable := c.Available()
+		c.setAvailable(*available)
+		if wasAvailable && !*available {
+			_ = c.Send("stream/end", protocol.StreamEnd{Roles: []string{"player"}})
+			resetClientStream(c)
+			if err := s.multiroom.MarkSpeakerUnavailable(context.Background(), c.ID()); err != nil && s.config.Debug {
+				log.Printf("Client %s unavailable transition failed: %v", c.ID(), err)
+			}
+		} else if !wasAvailable && *available {
+			s.topologyMu.Lock()
+			if runtime := s.runtimeForClient(c); runtime != nil {
+				runtime.group.removeClient(c)
+				runtime.group.addClient(c)
+			}
+			s.topologyMu.Unlock()
+		}
+		s.multiroom.clientStateChanged(c)
+	}
+}
+
+func mergeSupportedCommands(commandSets ...[]string) []string {
+	seen := make(map[string]struct{})
+	merged := make([]string, 0)
+	for _, commands := range commandSets {
+		for _, command := range commands {
+			command = strings.TrimSpace(command)
+			if command == "" {
+				continue
+			}
+			if _, exists := seen[command]; exists {
+				continue
+			}
+			seen[command] = struct{}{}
+			merged = append(merged, command)
+		}
+	}
+	return merged
 }
 
 func (s *Server) handleClientCommand(c *ServerClient, payload interface{}) {

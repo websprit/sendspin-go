@@ -68,25 +68,57 @@ func (s *Server) handleTrackEnded(groupID string) {
 // the server accepts the first codec it can handle.
 //
 // Supported: pcm (at source rate), flac, opus. Falls back to pcm.
-func negotiateCodec(c *ServerClient, sourceSampleRate int) string {
+type negotiatedPlayerFormat struct {
+	codec    string
+	channels int
+}
+
+func negotiatePlayerFormat(c *ServerClient, sourceSampleRate, sourceChannels int) negotiatedPlayerFormat {
 	if c.capabilities == nil {
-		return "pcm"
+		return negotiatedPlayerFormat{codec: "pcm", channels: sourceChannels}
 	}
 
 	for _, format := range c.capabilities.SupportedFormats {
+		if format.Channels != 1 && format.Channels != 2 {
+			continue
+		}
 		switch format.Codec {
 		case "pcm":
 			if format.SampleRate == sourceSampleRate && format.BitDepth == DefaultBitDepth {
-				return "pcm"
+				return negotiatedPlayerFormat{codec: "pcm", channels: format.Channels}
 			}
 		case "flac":
-			return "flac"
+			return negotiatedPlayerFormat{codec: "flac", channels: format.Channels}
 		case "opus":
-			return "opus"
+			return negotiatedPlayerFormat{codec: "opus", channels: format.Channels}
 		}
 	}
 
-	return "pcm"
+	return negotiatedPlayerFormat{codec: "pcm", channels: sourceChannels}
+}
+
+func convertChannels(samples []int32, sourceChannels, targetChannels int) []int32 {
+	if sourceChannels == targetChannels || len(samples) == 0 {
+		return samples
+	}
+	if sourceChannels == 2 && targetChannels == 1 {
+		mono := make([]int32, len(samples)/2)
+		for frame := range mono {
+			left := int64(samples[frame*2])
+			right := int64(samples[frame*2+1])
+			mono[frame] = int32((left + right) / 2)
+		}
+		return mono
+	}
+	if sourceChannels == 1 && targetChannels == 2 {
+		stereo := make([]int32, len(samples)*2)
+		for frame, sample := range samples {
+			stereo[frame*2] = sample
+			stereo[frame*2+1] = sample
+		}
+		return stereo
+	}
+	return samples
 }
 
 func strPtr(s string) *string {

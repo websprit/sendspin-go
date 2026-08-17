@@ -219,6 +219,97 @@ func TestMultiroomCoordinator_ShufflePersistsPermutationAndMovesBothDirections(t
 	}
 }
 
+func TestMultiroomCoordinator_GroupVolumePreservesMemberOffsetsWithClamp(t *testing.T) {
+	c := NewMultiroomCoordinator(MultiroomConfig{DefaultGroupID: "default"})
+	coordinator := c.(*multiroomCoordinator)
+	coordinator.mu.Lock()
+	coordinator.speakers["left"] = MultiroomSpeakerSnapshot{ID: "left", GroupID: "default", Volume: 20}
+	coordinator.speakers["right"] = MultiroomSpeakerSnapshot{ID: "right", GroupID: "default", Volume: 80}
+	group := coordinator.groups["default"]
+	group.Members["left"] = struct{}{}
+	group.Members["right"] = struct{}{}
+	coordinator.groups["default"] = group
+	coordinator.mu.Unlock()
+
+	result, err := c.Apply(context.Background(), MultiroomCommand{
+		Type:    MultiroomCommandControlPlayback,
+		GroupID: "default",
+		Control: PlaybackControlVolume,
+		Volume:  intPointer(90),
+	})
+	if err != nil {
+		t.Fatalf("volume: %v", err)
+	}
+	speakers := result.Snapshot.Speakers
+	if speakers["left"].Volume != 80 || speakers["right"].Volume != 100 {
+		t.Fatalf("redistributed volumes = left %d right %d, want 80/100", speakers["left"].Volume, speakers["right"].Volume)
+	}
+	if got := result.Snapshot.Groups["default"].Volume; got != 90 {
+		t.Fatalf("group volume = %d, want 90", got)
+	}
+}
+
+func TestMultiroomCoordinator_GroupMuteControlsMembers(t *testing.T) {
+	c := NewMultiroomCoordinator(MultiroomConfig{DefaultGroupID: "default"})
+	coordinator := c.(*multiroomCoordinator)
+	coordinator.mu.Lock()
+	coordinator.speakers["left"] = MultiroomSpeakerSnapshot{ID: "left", GroupID: "default", Muted: false}
+	coordinator.speakers["right"] = MultiroomSpeakerSnapshot{ID: "right", GroupID: "default", Muted: false}
+	group := coordinator.groups["default"]
+	group.Members["left"] = struct{}{}
+	group.Members["right"] = struct{}{}
+	coordinator.groups["default"] = group
+	coordinator.mu.Unlock()
+
+	result, err := c.Apply(context.Background(), MultiroomCommand{
+		Type:    MultiroomCommandControlPlayback,
+		GroupID: "default",
+		Control: PlaybackControlToggleMute,
+	})
+	if err != nil {
+		t.Fatalf("toggle_mute: %v", err)
+	}
+	if !result.Snapshot.Groups["default"].Muted || !result.Snapshot.Speakers["left"].Muted || !result.Snapshot.Speakers["right"].Muted {
+		t.Fatalf("toggle_mute snapshot = %+v speakers=%+v", result.Snapshot.Groups["default"], result.Snapshot.Speakers)
+	}
+}
+
+func TestMultiroomCoordinator_GroupControlsIgnoreControllerOnlyMembers(t *testing.T) {
+	ctx := context.Background()
+	coordinator := NewMultiroomCoordinator(MultiroomConfig{DefaultGroupID: "default"}).(*multiroomCoordinator)
+	coordinator.groups["default"].Members["player"] = struct{}{}
+	coordinator.groups["default"].Members["controller"] = struct{}{}
+	coordinator.speakers["player"] = MultiroomSpeakerSnapshot{ID: "player", GroupID: "default", Roles: []string{"player@v1"}, Volume: 20}
+	coordinator.speakers["controller"] = MultiroomSpeakerSnapshot{ID: "controller", GroupID: "default", Roles: []string{"controller@v1"}, Volume: 99, Muted: false}
+
+	result, err := coordinator.Apply(ctx, MultiroomCommand{
+		Type: MultiroomCommandControlPlayback, GroupID: "default",
+		Control: PlaybackControlVolume, Volume: intPointer(30),
+	})
+	if err != nil {
+		t.Fatalf("volume: %v", err)
+	}
+	if got := result.Snapshot.Speakers["player"].Volume; got != 30 {
+		t.Fatalf("player volume = %d, want 30", got)
+	}
+	if got := result.Snapshot.Speakers["controller"].Volume; got != 99 {
+		t.Fatalf("controller volume = %d, want unchanged 99", got)
+	}
+	if got := result.Snapshot.Groups["default"].Volume; got != 30 {
+		t.Fatalf("group volume = %d, want player-only 30", got)
+	}
+
+	result, err = coordinator.Apply(ctx, MultiroomCommand{
+		Type: MultiroomCommandControlPlayback, GroupID: "default", Control: PlaybackControlMute,
+	})
+	if err != nil {
+		t.Fatalf("mute: %v", err)
+	}
+	if !result.Snapshot.Speakers["player"].Muted || result.Snapshot.Speakers["controller"].Muted || !result.Snapshot.Groups["default"].Muted {
+		t.Fatalf("unexpected mute snapshot: %+v", result.Snapshot.Speakers)
+	}
+}
+
 func TestMultiroomCoordinator_NamedPlaylistsAndQueueCommands(t *testing.T) {
 	ctx := context.Background()
 	c := NewMultiroomCoordinator(MultiroomConfig{DefaultGroupID: "default"})

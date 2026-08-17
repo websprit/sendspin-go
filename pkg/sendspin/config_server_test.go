@@ -23,6 +23,8 @@ daemon: true
 control_token: "secret"
 multiroom_state: "/var/lib/sendspin/multiroom.json"
 secure_identity_path: "/var/lib/sendspin/server.identity"
+trusted_devices_path: "/var/lib/sendspin/trusted-devices.json"
+allow_insecure_control: true
 `
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatalf("seed: %v", err)
@@ -70,6 +72,12 @@ secure_identity_path: "/var/lib/sendspin/server.identity"
 	}
 	if cfg.SecureIdentityPath != "/var/lib/sendspin/server.identity" {
 		t.Errorf("secure_identity_path = %q", cfg.SecureIdentityPath)
+	}
+	if cfg.TrustedDevicesPath != "/var/lib/sendspin/trusted-devices.json" {
+		t.Errorf("trusted_devices_path = %q", cfg.TrustedDevicesPath)
+	}
+	if cfg.AllowInsecureControl == nil || !*cfg.AllowInsecureControl {
+		t.Errorf("allow_insecure_control = %v, want true", cfg.AllowInsecureControl)
 	}
 }
 
@@ -135,11 +143,15 @@ func TestApplyEnvAndFile_ServerEnvPrefix(t *testing.T) {
 func TestApplyEnvAndFile_ServerSecureConfigFileKeys(t *testing.T) {
 	fs := flag.NewFlagSet("server", flag.ContinueOnError)
 	secureIdentityPath := fs.String("secure-identity-path", "", "secure identity path")
+	trustedDevicesPath := fs.String("trusted-devices-path", "", "trusted devices path")
+	allowInsecureControl := fs.Bool("allow-insecure-control", false, "allow insecure control")
 	if err := fs.Parse(nil); err != nil {
 		t.Fatalf("parse: %v", err)
 	}
 	cfg := (&ServerConfigFile{
-		SecureIdentityPath: "/var/lib/sendspin/file.identity",
+		SecureIdentityPath:   "/var/lib/sendspin/file.identity",
+		TrustedDevicesPath:   "/var/lib/sendspin/trusted.json",
+		AllowInsecureControl: boolPtr(true),
 	}).AsStringMap()
 
 	if err := ApplyEnvAndFile(fs, map[string]bool{}, ServerEnvPrefix, cfg); err != nil {
@@ -148,4 +160,26 @@ func TestApplyEnvAndFile_ServerSecureConfigFileKeys(t *testing.T) {
 	if *secureIdentityPath != "/var/lib/sendspin/file.identity" {
 		t.Errorf("secure identity path = %q", *secureIdentityPath)
 	}
+	if *trustedDevicesPath != "/var/lib/sendspin/trusted.json" {
+		t.Errorf("trusted devices path = %q", *trustedDevicesPath)
+	}
+	if !*allowInsecureControl {
+		t.Errorf("allow insecure control = false, want true")
+	}
+}
+
+func TestRequireControlTokenOrExplicitInsecure(t *testing.T) {
+	if err := RequireControlTokenOrExplicitInsecure("secret", false); err != nil {
+		t.Fatalf("token configured: %v", err)
+	}
+	if err := RequireControlTokenOrExplicitInsecure("", true); err != nil {
+		t.Fatalf("explicit insecure allowed: %v", err)
+	}
+	if err := RequireControlTokenOrExplicitInsecure("", false); err == nil {
+		t.Fatal("empty token without explicit insecure opt-in succeeded")
+	}
+}
+
+func boolPtr(v bool) *bool {
+	return &v
 }

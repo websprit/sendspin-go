@@ -13,6 +13,8 @@ func TestControllerState_RepeatShuffleRoundTrip(t *testing.T) {
 		SupportedCommands: []string{"repeat_all", "shuffle"},
 		Volume:            50,
 		Muted:             false,
+		PositionMS:        12345,
+		SeekMaxMS:         120000,
 		Repeat:            "all",
 		Shuffle:           true,
 	}
@@ -34,6 +36,12 @@ func TestControllerState_RepeatShuffleRoundTrip(t *testing.T) {
 	if _, ok := raw["shuffle"]; !ok {
 		t.Errorf("marshaled controller state missing 'shuffle' key: %s", data)
 	}
+	if _, ok := raw["position_ms"]; !ok {
+		t.Errorf("marshaled controller state missing 'position_ms' key: %s", data)
+	}
+	if _, ok := raw["seek_max_ms"]; !ok {
+		t.Errorf("marshaled controller state missing 'seek_max_ms' key: %s", data)
+	}
 
 	var got ControllerState
 	if err := json.Unmarshal(data, &got); err != nil {
@@ -44,6 +52,32 @@ func TestControllerState_RepeatShuffleRoundTrip(t *testing.T) {
 	}
 	if got.Shuffle != true {
 		t.Errorf("Shuffle = %v, want true", got.Shuffle)
+	}
+	if got.PositionMS != 12345 || got.SeekMaxMS != 120000 {
+		t.Errorf("position fields = %d/%d, want 12345/120000", got.PositionMS, got.SeekMaxMS)
+	}
+}
+
+func TestControllerCommandParameterModelRoundTrip(t *testing.T) {
+	raw := []byte(`{"command":"volume_relative","volume_relative":-7,"position_ms":1234}`)
+	var cmd ControllerCommand
+	if err := json.Unmarshal(raw, &cmd); err != nil {
+		t.Fatalf("unmarshal controller command: %v", err)
+	}
+	if cmd.Command != "volume_relative" || cmd.VolumeRelative == nil || *cmd.VolumeRelative != -7 {
+		t.Fatalf("decoded volume_relative = %+v", cmd)
+	}
+	if cmd.PositionMS == nil || *cmd.PositionMS != 1234 {
+		t.Fatalf("decoded position_ms = %+v", cmd.PositionMS)
+	}
+
+	data, err := json.Marshal(ControllerCommand{Command: "seek_relative", PositionMS: int64ProtocolPointer(-5000)})
+	if err != nil {
+		t.Fatalf("marshal controller command: %v", err)
+	}
+	got := string(data)
+	if !strings.Contains(got, `"command":"seek_relative"`) || !strings.Contains(got, `"position_ms":-5000`) {
+		t.Fatalf("controller command JSON = %s", data)
 	}
 }
 
@@ -238,6 +272,8 @@ func TestPlayerCommandMarshaling(t *testing.T) {
 }
 
 func intPointer(value int) *int { return &value }
+
+func int64ProtocolPointer(value int64) *int64 { return &value }
 
 func TestServerHelloMarshaling(t *testing.T) {
 	hello := ServerHello{
@@ -536,5 +572,26 @@ func TestMetadataState_RoundTripPreservesValues(t *testing.T) {
 	// fields we set.
 	if !decoded.HasField("title") || !decoded.HasField("progress") {
 		t.Error("decoded.HasField missed a set field after round-trip")
+	}
+}
+
+func TestClientStateAvailabilityDecodesAtPayloadTopLevel(t *testing.T) {
+	var message Message
+	if err := json.Unmarshal([]byte(`{"type":"client/state","payload":{"available":false}}`), &message); err != nil {
+		t.Fatalf("unmarshal envelope: %v", err)
+	}
+	data, err := json.Marshal(message.Payload)
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	var state ClientStateMessage
+	if err := json.Unmarshal(data, &state); err != nil {
+		t.Fatalf("unmarshal state: %v", err)
+	}
+	if state.Available == nil || *state.Available {
+		t.Fatalf("available = %v, want false", state.Available)
+	}
+	if state.Player != nil {
+		t.Fatalf("player = %+v, want nil for availability-only message", state.Player)
 	}
 }

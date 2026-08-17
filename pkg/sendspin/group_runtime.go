@@ -71,7 +71,14 @@ func (r *groupRuntime) streamAt(currentTime int64, debug bool) bool {
 		return false
 	}
 
-	playAheadMs := computePlayAheadMs(r.group.Clients(), r.source.SampleRate(), r.source.Channels())
+	clients := r.group.Clients()
+	availablePlayers := make([]*ServerClient, 0, len(clients))
+	for _, client := range clients {
+		if client.HasRole("player") && client.Available() {
+			availablePlayers = append(availablePlayers, client)
+		}
+	}
+	playAheadMs := computePlayAheadMs(availablePlayers, r.source.SampleRate(), r.source.Channels())
 	playbackTime := currentTime + int64(playAheadMs)*1000
 	chunkSamples := (r.source.SampleRate() * ChunkDurationMs) / 1000
 	totalSamples := chunkSamples * r.source.Channels()
@@ -135,7 +142,10 @@ func (r *groupRuntime) streamAt(currentTime int64, debug bool) bool {
 		samples = r.applyDSPLocked(samples)
 	}
 
-	for _, c := range r.group.Clients() {
+	for _, c := range clients {
+		if c.HasRole("player") && !c.Available() {
+			continue
+		}
 		r.sendArtworkColorAndVisualizer(c, currentTime, playbackTime, samples)
 		r.sendSamples(c, currentTime, playbackTime, samples, debug)
 	}
@@ -248,6 +258,7 @@ func computePlayAheadMs(clients []*ServerClient, sampleRate, channels int) int {
 		}
 		c.mu.RLock()
 		codec := c.codec
+		streamChannels := c.streamChannels
 		capacity := 0
 		if c.capabilities != nil {
 			capacity = c.capabilities.BufferCapacity
@@ -256,7 +267,10 @@ func computePlayAheadMs(clients []*ServerClient, sampleRate, channels int) int {
 		if codec == "" || capacity <= 0 {
 			continue
 		}
-		byteRate := worstCaseCodecByteRate(codec, sampleRate, channels)
+		if streamChannels <= 0 {
+			streamChannels = channels
+		}
+		byteRate := worstCaseCodecByteRate(codec, sampleRate, streamChannels)
 		if byteRate <= 0 {
 			continue
 		}
@@ -296,6 +310,7 @@ func (r *groupRuntime) sendSamples(c *ServerClient, currentTime, playbackTime in
 		return
 	}
 	codec := c.codec
+	streamChannels := c.streamChannels
 	opusEncoder := c.opusEncoder
 	flacEncoder := c.flacEncoder
 	resampler := c.resampler
@@ -303,12 +318,12 @@ func (r *groupRuntime) sendSamples(c *ServerClient, currentTime, playbackTime in
 
 	var audioData []byte
 	var err error
+	toEncode := convertChannels(samples, r.source.Channels(), streamChannels)
 	switch codec {
 	case "opus":
 		if opusEncoder == nil {
 			return
 		}
-		toEncode := samples
 		if resampler != nil {
 			resampled := make([]int32, resampler.OutputSamplesNeeded(len(toEncode)))
 			written := resampler.Resample(toEncode, resampled)
@@ -319,9 +334,9 @@ func (r *groupRuntime) sendSamples(c *ServerClient, currentTime, playbackTime in
 		if flacEncoder == nil {
 			return
 		}
-		audioData, err = flacEncoder.Encode(samples)
+		audioData, err = flacEncoder.Encode(toEncode)
 	case "pcm":
-		audioData = encodePCM(samples)
+		audioData = encodePCM(toEncode)
 	default:
 		// A just-connected or moving client has not received stream/start yet.
 		return

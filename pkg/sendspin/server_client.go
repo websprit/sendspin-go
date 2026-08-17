@@ -35,16 +35,18 @@ type ServerClient struct {
 	muted             bool
 	staticDelayMS     int
 	supportedCommands []string
+	unavailable       bool
 
 	goodbyeReason   string // reason from the last client/goodbye, if any
 	groupID         string
 	groupGeneration uint64
 
-	codec         string
-	opusEncoder   *encode.OpusEncoder
-	flacEncoder   *encode.FLACEncoder
-	resampler     *audio.Resampler // non-nil only when source rate != 48kHz
-	bufferTracker *BufferTracker
+	codec          string
+	streamChannels int
+	opusEncoder    *encode.OpusEncoder
+	flacEncoder    *encode.FLACEncoder
+	resampler      *audio.Resampler // non-nil only when source rate != 48kHz
+	bufferTracker  *BufferTracker
 
 	artworkChannels []protocol.ArtworkChannel
 	artworkKey      string
@@ -148,6 +150,23 @@ func (c *ServerClient) Muted() bool {
 	return c.muted
 }
 
+func (c *ServerClient) Available() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return !c.unavailable
+}
+
+func (c *ServerClient) setAvailable(available bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.unavailable = !available
+	if available && c.state == "external_source" {
+		c.state = "synchronized"
+	} else if !available {
+		c.state = "external_source"
+	}
+}
+
 // StaticDelayMS returns the client's reported fixed playback delay in
 // milliseconds. Safe to call concurrently with state updates.
 func (c *ServerClient) StaticDelayMS() int {
@@ -167,18 +186,17 @@ func (c *ServerClient) BufferCapacityBytes() int {
 	return c.capabilities.BufferCapacity
 }
 
-// SupportedCommands returns the player's currently reported command set. If
-// client/state has not reported commands yet, it falls back to client/hello.
+// SupportedCommands returns the stable union of the player's hello and state
+// command sets. A client/state update may add dynamic commands, but must not
+// erase capabilities advertised during negotiation.
 func (c *ServerClient) SupportedCommands() []string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	commands := c.supportedCommands
-	if len(commands) == 0 && c.capabilities != nil {
-		commands = c.capabilities.SupportedCommands
+	var helloCommands []string
+	if c.capabilities != nil {
+		helloCommands = c.capabilities.SupportedCommands
 	}
-	out := make([]string, len(commands))
-	copy(out, commands)
-	return out
+	return mergeSupportedCommands(helloCommands, c.supportedCommands)
 }
 
 // setGoodbyeReason records the reason from a client/goodbye message.

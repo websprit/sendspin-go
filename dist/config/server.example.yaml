@@ -72,3 +72,26 @@
 # Generate a strong random value before exposing the service beyond an isolated
 # development LAN.
 # control_token: "replace-with-a-strong-random-token"
+
+# Refuse to start without control_token unless this is explicitly true.
+# Use only on an isolated, trusted development LAN; never expose that listener
+# to the Internet.
+# allow_insecure_control: false
+
+# Persist observed native client metadata for the authenticated security API.
+# No passwords or pre-shared keys are stored in this file.
+# trusted_devices_path: "/var/lib/sendspin/trusted-devices.json"
+
+# ---------------------------------------------------------------------------
+# NAS music library
+# ---------------------------------------------------------------------------
+
+# Repeatable roots scanned by /api/v1/library/refresh. Supported local formats
+# include MP3, FLAC, WAV, M4A, AAC, ALAC, OGG, and Opus. The latter five use
+# ffmpeg at playback time.
+# library_roots:
+#   - "/srv/music"
+#   - "/mnt/nas/music"
+
+# Persist the incremental mtime/size/SHA-256 library index across restarts.
+# library_index: "/var/lib/sendspin/library-index.json"

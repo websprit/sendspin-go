@@ -168,19 +168,74 @@ func TestWAVSourceRejectsUnsupportedAndMalformedFormats(t *testing.T) {
 		t.Fatalf("malformed wav accepted unexpectedly")
 	}
 
-	aac := filepath.Join(dir, "track.aac")
-	if err := os.WriteFile(aac, []byte("audio"), 0o600); err != nil {
-		t.Fatalf("write aac: %v", err)
+	txt := filepath.Join(dir, "track.txt")
+	if err := os.WriteFile(txt, []byte("audio"), 0o600); err != nil {
+		t.Fatalf("write txt: %v", err)
 	}
-	_, err := NewAudioSource(aac)
-	if err == nil || !strings.Contains(err.Error(), "supported: .mp3, .flac, .wav") {
+	_, err := NewAudioSource(txt)
+	if err == nil || !strings.Contains(err.Error(), "supported: .mp3, .flac, .wav, .m4a, .aac, .alac, .ogg, .opus") {
 		t.Fatalf("unsupported error = %v", err)
 	}
-	supportedList := strings.TrimPrefix(err.Error()[strings.Index(err.Error(), "supported: "):], "supported: ")
-	for _, unsupported := range []string{".aac", ".m4a", ".ogg"} {
-		if strings.Contains(supportedList, unsupported) {
-			t.Fatalf("unsupported format %s appeared in supported list: %v", unsupported, err)
-		}
+}
+
+func TestFFmpegLocalSourceSinglePassLoopAndExitErrors(t *testing.T) {
+	dir := t.TempDir()
+	installFakeFFmpeg(t, dir, `#!/bin/sh
+printf '\001\000\377\377\002\000\376\377'
+exit 0
+`)
+	path := filepath.Join(dir, "track.m4a")
+	if err := os.WriteFile(path, []byte("audio"), 0o600); err != nil {
+		t.Fatalf("write m4a: %v", err)
+	}
+
+	singlePass, err := NewSinglePassAudioSource(path)
+	if err != nil {
+		t.Fatalf("new single-pass m4a: %v", err)
+	}
+	defer singlePass.Close()
+	if singlePass.SampleRate() != 48000 || singlePass.Channels() != 2 {
+		t.Fatalf("format = %d/%d", singlePass.SampleRate(), singlePass.Channels())
+	}
+	title, artist, album := singlePass.Metadata()
+	if title != "track" || artist != "Unknown Artist" || album != "Unknown Album" {
+		t.Fatalf("metadata = %q, %q, %q", title, artist, album)
+	}
+	buf := make([]int32, 8)
+	n, err := singlePass.Read(buf)
+	if n != 4 || !errors.Is(err, io.EOF) {
+		t.Fatalf("single-pass read = %d, %v", n, err)
+	}
+	if want := []int32{1 << 8, -1 << 8, 2 << 8, -2 << 8, 0, 0, 0, 0}; !int32SlicesEqual(buf, want) {
+		t.Fatalf("single-pass samples = %#v, want %#v", buf, want)
+	}
+
+	looping, err := NewAudioSource(path)
+	if err != nil {
+		t.Fatalf("new looping m4a: %v", err)
+	}
+	defer looping.Close()
+	loopBuf := make([]int32, 6)
+	n, err = looping.Read(loopBuf)
+	if n != 6 || err != nil {
+		t.Fatalf("looping read = %d, %v", n, err)
+	}
+	if want := []int32{1 << 8, -1 << 8, 2 << 8, -2 << 8, 1 << 8, -1 << 8}; !int32SlicesEqual(loopBuf, want) {
+		t.Fatalf("looping samples = %#v, want %#v", loopBuf, want)
+	}
+
+	installFakeFFmpeg(t, dir, `#!/bin/sh
+printf '\001\000'
+exit 3
+`)
+	failing, err := NewSinglePassAudioSource(path)
+	if err != nil {
+		t.Fatalf("new failing source: %v", err)
+	}
+	defer failing.Close()
+	n, err = failing.Read(make([]int32, 4))
+	if n != 1 || err == nil || !strings.Contains(err.Error(), "ffmpeg exited") {
+		t.Fatalf("failing read = %d, %v", n, err)
 	}
 }
 
@@ -251,4 +306,13 @@ func int32SlicesEqual(a, b []int32) bool {
 		}
 	}
 	return true
+}
+
+func installFakeFFmpeg(t *testing.T, dir, script string) {
+	t.Helper()
+	path := filepath.Join(dir, "ffmpeg")
+	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+		t.Fatalf("write fake ffmpeg: %v", err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }

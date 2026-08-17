@@ -21,6 +21,15 @@ type ControllerConfig struct {
 	// May be nil if the caller only wants to push capabilities.
 	OnCommand func(client *ServerClient, command string)
 
+	// OnControllerCommand is called with the full controller command payload,
+	// including optional numeric parameters such as volume and position_ms.
+	OnControllerCommand func(client *ServerClient, command protocol.ControllerCommand)
+
+	Volume     int
+	Muted      bool
+	PositionMS int64
+	SeekMaxMS  int64
+
 	// Repeat is the group's initial repeat mode ("off", "one", "all").
 	// Empty defaults to "off".
 	Repeat string
@@ -45,10 +54,14 @@ type ControllerConfig struct {
 type ControllerGroupRole struct {
 	config ControllerConfig
 
-	mu      sync.Mutex
-	repeat  string
-	shuffle bool
-	group   *Group
+	mu         sync.Mutex
+	repeat     string
+	shuffle    bool
+	volume     int
+	muted      bool
+	positionMS int64
+	seekMaxMS  int64
+	group      *Group
 }
 
 // NewControllerRole creates a ControllerGroupRole with the given config.
@@ -58,9 +71,13 @@ func NewControllerRole(config ControllerConfig) *ControllerGroupRole {
 		repeat = "off"
 	}
 	return &ControllerGroupRole{
-		config:  config,
-		repeat:  repeat,
-		shuffle: config.Shuffle,
+		config:     config,
+		repeat:     repeat,
+		shuffle:    config.Shuffle,
+		volume:     clampInt(config.Volume, 0, 100),
+		muted:      config.Muted,
+		positionMS: config.PositionMS,
+		seekMaxMS:  config.SeekMaxMS,
 	}
 }
 
@@ -87,6 +104,19 @@ func (r *ControllerGroupRole) Shuffle() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.shuffle
+}
+
+func (r *ControllerGroupRole) SetTransportState(volume int, muted bool, positionMS int64, seekMaxMS int64) {
+	r.mu.Lock()
+	changed := r.volume != clampInt(volume, 0, 100) || r.muted != muted || r.positionMS != positionMS || r.seekMaxMS != seekMaxMS
+	r.volume = clampInt(volume, 0, 100)
+	r.muted = muted
+	r.positionMS = positionMS
+	r.seekMaxMS = seekMaxMS
+	r.mu.Unlock()
+	if changed {
+		r.broadcastState()
+	}
 }
 
 // SetRepeat updates the group's repeat mode and broadcasts the new
@@ -136,11 +166,17 @@ func (r *ControllerGroupRole) OnClientLeave(id string, name string) {}
 func (r *ControllerGroupRole) controllerStateMessage() protocol.ServerStateMessage {
 	r.mu.Lock()
 	repeat, shuffle := r.repeat, r.shuffle
+	volume, muted := r.volume, r.muted
+	positionMS, seekMaxMS := r.positionMS, r.seekMaxMS
 	r.mu.Unlock()
 
 	return protocol.ServerStateMessage{
 		Controller: &protocol.ControllerState{
 			SupportedCommands: r.config.SupportedCommands,
+			Volume:            volume,
+			Muted:             muted,
+			PositionMS:        positionMS,
+			SeekMaxMS:         seekMaxMS,
 			Repeat:            repeat,
 			Shuffle:           shuffle,
 		},
@@ -154,6 +190,8 @@ func (r *ControllerGroupRole) broadcastState() {
 	r.mu.Lock()
 	g := r.group
 	repeat, shuffle := r.repeat, r.shuffle
+	volume, muted := r.volume, r.muted
+	positionMS, seekMaxMS := r.positionMS, r.seekMaxMS
 	r.mu.Unlock()
 
 	if g == nil {
@@ -163,6 +201,10 @@ func (r *ControllerGroupRole) broadcastState() {
 	ctrlState := protocol.ServerStateMessage{
 		Controller: &protocol.ControllerState{
 			SupportedCommands: r.config.SupportedCommands,
+			Volume:            volume,
+			Muted:             muted,
+			PositionMS:        positionMS,
+			SeekMaxMS:         seekMaxMS,
 			Repeat:            repeat,
 			Shuffle:           shuffle,
 		},
@@ -198,9 +240,7 @@ func (r *ControllerGroupRole) broadcastState() {
 // HandleMessage parses a controller command payload and invokes the
 // OnCommand callback.
 func (r *ControllerGroupRole) HandleMessage(c *ServerClient, payload json.RawMessage) error {
-	var cmd struct {
-		Command string `json:"command"`
-	}
+	var cmd protocol.ControllerCommand
 	if err := json.Unmarshal(payload, &cmd); err != nil {
 		return fmt.Errorf("invalid controller command: %w", err)
 	}
@@ -211,6 +251,19 @@ func (r *ControllerGroupRole) HandleMessage(c *ServerClient, payload json.RawMes
 	if r.config.OnCommand != nil {
 		r.config.OnCommand(c, cmd.Command)
 	}
+	if r.config.OnControllerCommand != nil {
+		r.config.OnControllerCommand(c, cmd)
+	}
 
 	return nil
+}
+
+func clampInt(value, minimum, maximum int) int {
+	if value < minimum {
+		return minimum
+	}
+	if value > maximum {
+		return maximum
+	}
+	return value
 }

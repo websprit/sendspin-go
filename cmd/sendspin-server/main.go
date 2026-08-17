@@ -30,10 +30,12 @@ var (
 	discoverClients = flag.Bool("discover-clients", false, "Enable server-initiated discovery: browse _sendspin._tcp and dial out to clients")
 	daemon          = flag.Bool("daemon", false, "Daemon mode: log to stdout only (journalctl-friendly), no TUI, no log file")
 	configPath      = flag.String("config", "", "Path to server.yaml config file. Default search: $SENDSPIN_SERVER_CONFIG, ~/.config/sendspin/server.yaml, /etc/sendspin/server.yaml.")
-	controlToken    = flag.String("control-token", "", "Bearer token required by /api/v1 (empty allows trusted-LAN access)")
+	controlToken    = flag.String("control-token", "", "Bearer token required by /api/v1")
+	allowInsecure   = flag.Bool("allow-insecure-control", false, "Allow /api/v1 without a bearer token; intended only for explicitly trusted deployments")
 	multiroomState  = flag.String("multiroom-state", "", "Path to persistent multiroom JSON state (empty is memory-only)")
 	libraryIndex    = flag.String("library-index", "", "Path to persistent library JSON index (empty is memory-only)")
 	secureIdentity  = flag.String("secure-identity-path", "", "Path to persistent Curve25519 server identity for future encrypted transport")
+	trustedDevices  = flag.String("trusted-devices-path", "", "Path to persistent trusted-device JSON store (empty disables persistence)")
 	libraryRoots    = sendspin.NewLibraryRootsFlag(nil)
 )
 
@@ -53,6 +55,9 @@ func main() {
 	}
 	if err := sendspin.ApplyEnvAndFile(flag.CommandLine, setByUser, sendspin.ServerEnvPrefix, cfg.AsStringMap()); err != nil {
 		log.Fatalf("config overlay: %v", err)
+	}
+	if err := sendspin.RequireControlTokenOrExplicitInsecure(*controlToken, *allowInsecure); err != nil {
+		log.Fatalf("config: %v", err)
 	}
 
 	useTUI := !(*noTUI || *daemon)
@@ -125,6 +130,7 @@ func main() {
 		LibraryRoots:       libraryRoots.Values(),
 		LibraryIndex:       *libraryIndex,
 		SecureIdentityPath: *secureIdentity,
+		TrustedDevicesPath: *trustedDevices,
 	})
 	if err != nil {
 		log.Fatalf("Failed to create server: %v", err)

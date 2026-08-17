@@ -762,6 +762,24 @@ func TestComputePlayAheadMsUsesClientCapacityBounds(t *testing.T) {
 	}
 }
 
+func TestComputePlayAheadMsUsesNegotiatedClientChannels(t *testing.T) {
+	mono := newRuntimeTestClient("mono")
+	mono.capabilities.BufferCapacity = 600
+	mono.codec = "pcm"
+	mono.streamChannels = 1
+	if got, want := computePlayAheadMs([]*ServerClient{mono}, 1000, 2), 200; got != want {
+		t.Fatalf("stereo source to mono client play-ahead = %d, want %d", got, want)
+	}
+
+	stereo := newRuntimeTestClient("stereo")
+	stereo.capabilities.BufferCapacity = 600
+	stereo.codec = "flac"
+	stereo.streamChannels = 2
+	if got, want := computePlayAheadMs([]*ServerClient{stereo}, 1000, 1), 100; got != want {
+		t.Fatalf("mono source to stereo client play-ahead = %d, want %d", got, want)
+	}
+}
+
 func TestGroupRuntimeCompatiblePreloadSwapKeepsStreamOpenAndRefreshesMetadata(t *testing.T) {
 	current := &runtimeTestSource{value: 0x10200, rate: 48000, channels: 2}
 	next := &runtimeTestSource{value: 0x20400, rate: 48000, channels: 2}

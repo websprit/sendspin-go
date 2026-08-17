@@ -47,7 +47,7 @@ func (r *PlayerGroupRole) Role() string { return "player" }
 // OnClientJoin negotiates a codec, creates encoder/resampler if needed,
 // and sends stream/start to clients advertising the player role.
 func (r *PlayerGroupRole) OnClientJoin(c *ServerClient) {
-	if !c.HasRole("player") {
+	if !c.HasRole("player") || !c.Available() {
 		return
 	}
 	assignedGroup, assignedGeneration := c.groupAssignment()
@@ -55,7 +55,9 @@ func (r *PlayerGroupRole) OnClientJoin(c *ServerClient) {
 		return
 	}
 
-	codec := negotiateCodec(c, r.config.SampleRate)
+	format := negotiatePlayerFormat(c, r.config.SampleRate, r.config.Channels)
+	codec := format.codec
+	streamChannels := format.channels
 
 	var opusEncoder *encode.OpusEncoder
 	var flacEncoder *encode.FLACEncoder
@@ -64,13 +66,13 @@ func (r *PlayerGroupRole) OnClientJoin(c *ServerClient) {
 	switch codec {
 	case "opus":
 		if r.config.SampleRate != 48000 {
-			resampler = audio.NewResampler(r.config.SampleRate, 48000, r.config.Channels)
+			resampler = audio.NewResampler(r.config.SampleRate, 48000, streamChannels)
 			log.Printf("Created resampler: %dHz -> 48kHz for Opus (client: %s)", r.config.SampleRate, c.Name())
 		}
 
 		opusChunkSamples := (48000 * ChunkDurationMs) / 1000
 		if r.config.NewEncoder != nil {
-			encoder, err := r.config.NewEncoder(48000, r.config.Channels, opusChunkSamples)
+			encoder, err := r.config.NewEncoder(48000, streamChannels, opusChunkSamples)
 			if err != nil {
 				log.Printf("Failed to create Opus encoder for %s, falling back to PCM: %v", c.Name(), err)
 				codec = "pcm"
@@ -86,7 +88,7 @@ func (r *PlayerGroupRole) OnClientJoin(c *ServerClient) {
 	case "flac":
 		chunkSamples := (r.config.SampleRate * ChunkDurationMs) / 1000
 		if r.config.NewFLACEncoder != nil {
-			encoder, err := r.config.NewFLACEncoder(r.config.SampleRate, r.config.Channels, r.config.BitDepth, chunkSamples)
+			encoder, err := r.config.NewFLACEncoder(r.config.SampleRate, streamChannels, r.config.BitDepth, chunkSamples)
 			if err != nil {
 				log.Printf("Failed to create FLAC encoder for %s, falling back to PCM: %v", c.Name(), err)
 				codec = "pcm"
@@ -121,7 +123,7 @@ func (r *PlayerGroupRole) OnClientJoin(c *ServerClient) {
 		Player: &protocol.StreamStartPlayer{
 			Codec:       codec,
 			SampleRate:  streamSampleRate,
-			Channels:    r.config.Channels,
+			Channels:    streamChannels,
 			BitDepth:    streamBitDepth,
 			CodecHeader: codecHeaderB64,
 		},
@@ -139,6 +141,7 @@ func (r *PlayerGroupRole) OnClientJoin(c *ServerClient) {
 		return
 	}
 	c.codec = codec
+	c.streamChannels = streamChannels
 	c.opusEncoder = opusEncoder
 	c.flacEncoder = flacEncoder
 	c.resampler = resampler

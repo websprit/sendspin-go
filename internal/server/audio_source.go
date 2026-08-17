@@ -93,8 +93,13 @@ func newAudioSource(pathOrURL string, loop bool) (AudioSource, error) {
 			if err != nil {
 				return nil, err
 			}
+		case ".m4a", ".aac", ".alac", ".ogg", ".opus":
+			source, err = newFFmpegLocalSource(pathOrURL, loop)
+			if err != nil {
+				return nil, err
+			}
 		default:
-			return nil, fmt.Errorf("unsupported audio format: %s (supported: .mp3, .flac, .wav)", ext)
+			return nil, fmt.Errorf("unsupported audio format: %s (supported: .mp3, .flac, .wav, .m4a, .aac, .alac, .ogg, .opus)", ext)
 		}
 	}
 
@@ -532,13 +537,18 @@ func (s *HTTPMP3Source) Close() error {
 // FFmpegSource streams audio from any URL/format using ffmpeg
 // Supports HLS (.m3u8), DASH, and other streaming protocols
 type FFmpegSource struct {
-	url        string
+	input      string
 	cmd        *exec.Cmd
 	stdout     io.ReadCloser
 	reader     *bufio.Reader
 	sampleRate int
 	channels   int
 	title      string
+	artist     string
+	album      string
+	loop       bool
+	local      bool
+	waited     bool
 }
 
 // NewFFmpegSource creates an ffmpeg-backed source for HLS and other streaming URLs.
@@ -547,7 +557,23 @@ func NewFFmpegSource(url string) (*FFmpegSource, error) {
 	if !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
 		return nil, fmt.Errorf("unsupported URL scheme: only http and https are allowed")
 	}
+	return newFFmpegProcessSource(url, "Live Stream", "Live Stream", "", false, false)
+}
 
+func newFFmpegLocalSource(path string, loop bool) (*FFmpegSource, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, fmt.Errorf("failed to stat ffmpeg audio file: %w", err)
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("ffmpeg audio path is a directory: %s", path)
+	}
+	tags, _ := metadata.Read(path)
+	tags = metadata.ApplyFallback(tags, path)
+	return newFFmpegProcessSource(filepath.Clean(path), tags.Title, metadataOrUnknown(tags.Artist, "Unknown Artist"), metadataOrUnknown(tags.Album, "Unknown Album"), loop, true)
+}
+
+func newFFmpegProcessSource(input, title, artist, album string, loop, local bool) (*FFmpegSource, error) {
 	// Check if ffmpeg is available
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
 		return nil, fmt.Errorf("ffmpeg not found in PATH: %w (install with: brew install ffmpeg)", err)
@@ -556,68 +582,110 @@ func NewFFmpegSource(url string) (*FFmpegSource, error) {
 	sampleRate := 48000
 	channels := 2
 
-	cmd := exec.Command("ffmpeg",
-		"-loglevel", "error", // Only show errors
-		"-i", url,
-		"-f", "s16le",
-		"-ar", fmt.Sprintf("%d", sampleRate),
-		"-ac", fmt.Sprintf("%d", channels),
-		"-")
-
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get ffmpeg stdout: %w", err)
-	}
-
-	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("failed to start ffmpeg: %w", err)
-	}
-
-	log.Printf("Streaming via ffmpeg: %s (sample rate: %d Hz, channels: %d)", url, sampleRate, channels)
-
-	return &FFmpegSource{
-		url:        url,
-		cmd:        cmd,
-		stdout:     stdout,
-		reader:     bufio.NewReader(stdout),
+	source := &FFmpegSource{
+		input:      input,
 		sampleRate: sampleRate,
 		channels:   channels,
-		title:      "Live Stream",
-	}, nil
+		title:      title,
+		artist:     artist,
+		album:      album,
+		loop:       loop,
+		local:      local,
+	}
+	if err := source.start(); err != nil {
+		return nil, err
+	}
+
+	log.Printf("Streaming via ffmpeg: %s (sample rate: %d Hz, channels: %d)", input, sampleRate, channels)
+
+	return source, nil
+}
+
+func (s *FFmpegSource) start() error {
+	cmd := exec.Command("ffmpeg",
+		"-nostdin",
+		"-loglevel", "error",
+		"-i", s.input,
+		"-f", "s16le",
+		"-ar", fmt.Sprintf("%d", s.sampleRate),
+		"-ac", fmt.Sprintf("%d", s.channels),
+		"-")
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return fmt.Errorf("failed to get ffmpeg stdout: %w", err)
+	}
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("failed to start ffmpeg: %w", err)
+	}
+	s.cmd = cmd
+	s.stdout = stdout
+	s.reader = bufio.NewReader(stdout)
+	s.waited = false
+	return nil
 }
 
 func (s *FFmpegSource) Read(samples []int32) (int, error) {
-	numBytes := len(samples) * 2 // int16 = 2 bytes
-	buf := make([]byte, numBytes)
-
-	n, err := io.ReadFull(s.reader, buf)
-	if err != nil {
-		return 0, err
+	total := 0
+	processSamples := 0
+	buf := make([]byte, 4096)
+	for total < len(samples) {
+		remainingBytes := (len(samples) - total) * 2
+		if remainingBytes < len(buf) {
+			buf = buf[:remainingBytes]
+		}
+		n, err := s.reader.Read(buf)
+		numSamples := n / 2
+		for i := 0; i < numSamples; i++ {
+			sample16 := int16(binary.LittleEndian.Uint16(buf[i*2 : i*2+2]))
+			samples[total+i] = int32(sample16) << 8
+		}
+		total += numSamples
+		processSamples += numSamples
+		if err == nil {
+			continue
+		}
+		if err != io.EOF {
+			return total, err
+		}
+		if waitErr := s.wait(); waitErr != nil {
+			return total, fmt.Errorf("ffmpeg exited: %w", waitErr)
+		}
+		if !s.loop || !s.local {
+			return total, io.EOF
+		}
+		if processSamples == 0 {
+			return total, io.EOF
+		}
+		if err := s.start(); err != nil {
+			return total, err
+		}
+		processSamples = 0
 	}
-
-	// Convert bytes to int16, then scale to 24-bit range
-	numSamples := n / 2
-	for i := 0; i < numSamples; i++ {
-		sample16 := int16(binary.LittleEndian.Uint16(buf[i*2 : i*2+2]))
-		// Left-shift by 8 to convert 16-bit range to 24-bit range
-		samples[i] = int32(sample16) << 8
-	}
-
-	return numSamples, nil
+	return total, nil
 }
 
 func (s *FFmpegSource) SampleRate() int { return s.sampleRate }
 func (s *FFmpegSource) Channels() int   { return s.channels }
 func (s *FFmpegSource) Metadata() (string, string, string) {
-	return s.title, "Live Stream", ""
+	return s.title, s.artist, s.album
 }
 func (s *FFmpegSource) Close() error {
 	if s.stdout != nil {
-		s.stdout.Close()
+		_ = s.stdout.Close()
 	}
 	if s.cmd != nil && s.cmd.Process != nil {
-		s.cmd.Process.Kill()
-		s.cmd.Wait()
+		if !s.waited {
+			_ = s.cmd.Process.Kill()
+			return s.wait()
+		}
 	}
 	return nil
+}
+
+func (s *FFmpegSource) wait() error {
+	if s.cmd == nil || s.waited {
+		return nil
+	}
+	s.waited = true
+	return s.cmd.Wait()
 }

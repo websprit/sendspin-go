@@ -5,6 +5,7 @@ package metadata
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"mime"
 	"os"
@@ -75,11 +76,17 @@ func ReadMP3(path string) (Tags, error) {
 		}
 	}
 	if tags.DurationMS == 0 {
-		if _, err := f.Seek(0, io.SeekStart); err == nil {
-			if decoder, err := mp3.NewDecoder(f); err == nil && decoder.SampleRate() > 0 {
-				tags.DurationMS = decoder.Length() * 1000 / int64(decoder.SampleRate()*2*2)
-			}
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return Tags{}, err
 		}
+		decoder, err := mp3.NewDecoder(f)
+		if err != nil {
+			return Tags{}, err
+		}
+		if decoder.SampleRate() <= 0 {
+			return Tags{}, fmt.Errorf("invalid MP3 sample rate")
+		}
+		tags.DurationMS = decoder.Length() * 1000 / int64(decoder.SampleRate()*2*2)
 	}
 	return tags, nil
 }

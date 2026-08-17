@@ -43,6 +43,11 @@ type ServerConfig struct {
 	// SecureIdentityPath persists the opt-in encrypted transport server
 	// identity. Empty preserves the existing plaintext /sendspin path.
 	SecureIdentityPath string
+	// TrustedDevicesPath persists observed native clients for /api/v1/security.
+	TrustedDevicesPath string
+	// TrustedDeviceStore optionally injects trusted-device persistence. If nil
+	// and TrustedDevicesPath is set, a JSON store is created at that path.
+	TrustedDeviceStore TrustedDeviceStore
 
 	// EnableMDNS enables mDNS service advertisement (default: true)
 	EnableMDNS bool
@@ -128,6 +133,9 @@ func NewServer(config ServerConfig) (*Server, error) {
 	if config.SupportedRoles == nil {
 		config.SupportedRoles = []string{"player", "metadata", "controller", "artwork", "visualizer", "color"}
 	}
+	if config.TrustedDeviceStore == nil && config.TrustedDevicesPath != "" {
+		config.TrustedDeviceStore = NewJSONTrustedDeviceStore(config.TrustedDevicesPath)
+	}
 
 	mux := http.NewServeMux()
 
@@ -136,11 +144,7 @@ func NewServer(config ServerConfig) (*Server, error) {
 		serverID: serverID,
 		mux:      mux,
 		upgrader: websocket.Upgrader{
-			CheckOrigin: func(r *http.Request) bool {
-				// TODO: For production, implement proper origin validation.
-				// Currently permissive for local-network deployments.
-				return true
-			},
+			CheckOrigin: sameOriginOrNativeClient,
 		},
 		clients:    make(map[string]*ServerClient),
 		runtimes:   make(map[string]*groupRuntime),
@@ -268,7 +272,7 @@ func (s *Server) Start() error {
 	}
 
 	s.mux.HandleFunc("/sendspin", s.handleWebSocket)
-	registerControlAPI(s.mux, s.multiroom, s.config.ControlToken, NewLibraryWithIndex(s.config.LibraryRoots, s.config.LibraryIndex))
+	registerControlAPIWithSecurityStore(s.mux, s.multiroom, s.config.ControlToken, s.config.TrustedDeviceStore, NewLibraryWithIndex(s.config.LibraryRoots, s.config.LibraryIndex))
 	s.mux.Handle("/", NewServerUIHandler())
 
 	s.wg.Add(1)
@@ -459,6 +463,7 @@ func (s *Server) handleConnection(conn *websocket.Conn) (retry bool) {
 	}
 
 	log.Printf("Client hello: %s (ID: %s, Roles: %v)", hello.Name, hello.ClientID, hello.SupportedRoles)
+	s.rememberTrustedDevice(hello)
 
 	c := &ServerClient{
 		id:                hello.ClientID,
@@ -536,6 +541,22 @@ func (s *Server) handleConnection(conn *websocket.Conn) (retry bool) {
 	return c.GoodbyeReason() == goodbyeReasonRestart
 }
 
+func (s *Server) rememberTrustedDevice(hello protocol.ClientHello) {
+	if s.config.TrustedDeviceStore == nil {
+		return
+	}
+	now := time.Now().UTC()
+	if err := s.config.TrustedDeviceStore.TrustDevice(context.Background(), TrustedDevice{
+		ClientID:   hello.ClientID,
+		Name:       hello.Name,
+		TrustLevel: "native",
+		CreatedAt:  now,
+		LastSeenAt: now,
+	}); err != nil {
+		log.Printf("Failed to persist trusted device %s: %v", hello.ClientID, err)
+	}
+}
+
 func (s *Server) clientWriter(c *ServerClient) {
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
@@ -591,26 +612,50 @@ func (s *Server) runtimeForClient(c *ServerClient) *groupRuntime {
 }
 
 func (s *Server) controllerConfig(groupID string, playlist *PlaylistSpec) *ControllerConfig {
-	commands := []string{"play", "pause", "stop"}
+	commands := []string{"play", "pause", "stop", "volume", "volume_relative", "mute", "unmute", "toggle_mute", "seek", "seek_relative", "switch"}
 	repeat := "off"
 	shuffle := false
+	volume := 0
+	muted := false
+	positionMS := int64(0)
 	if playlist != nil {
 		commands = append(commands, "next", "previous", "repeat_off", "repeat_one", "repeat_all", "shuffle", "unshuffle")
 		repeat = playlist.Repeat
 		shuffle = playlist.Shuffle
 	}
+	if s.multiroom != nil && s.multiroom.state != nil {
+		s.multiroom.state.mu.Lock()
+		if group, ok := s.multiroom.state.groups[groupID]; ok {
+			volume = group.Volume
+			muted = group.Muted
+			positionMS = group.PositionMS
+		}
+		s.multiroom.state.mu.Unlock()
+	}
 	return &ControllerConfig{
 		SupportedCommands: commands,
+		Volume:            volume,
+		Muted:             muted,
+		PositionMS:        positionMS,
 		Repeat:            repeat,
 		Shuffle:           shuffle,
 		ClockMicros:       s.getClockMicros,
-		OnCommand: func(_ *ServerClient, command string) {
+		OnControllerCommand: func(client *ServerClient, command protocol.ControllerCommand) {
+			if command.Command == string(PlaybackControlSwitch) {
+				if _, err := s.multiroom.SwitchSpeakerGroup(context.Background(), client.ID()); err != nil {
+					log.Printf("Client %s switch group failed: %v", client.ID(), err)
+				}
+				return
+			}
 			if _, err := s.multiroom.Apply(context.Background(), MultiroomCommand{
-				Type:    MultiroomCommandControlPlayback,
-				GroupID: groupID,
-				Control: PlaybackControl(command),
+				Type:           MultiroomCommandControlPlayback,
+				GroupID:        groupID,
+				Control:        PlaybackControl(command.Command),
+				PositionMS:     command.PositionMS,
+				Volume:         command.Volume,
+				VolumeRelative: command.VolumeRelative,
 			}); err != nil {
-				log.Printf("Group %s playback command %q failed: %v", groupID, command, err)
+				log.Printf("Group %s controller command %q failed: %v", groupID, command.Command, err)
 			}
 		},
 	}

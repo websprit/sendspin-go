@@ -17,19 +17,25 @@ const ServerEnvPrefix = "SENDSPIN_SERVER_"
 // that could reasonably be meaningful (bool) are pointers so absence in
 // the YAML can be distinguished from an explicit false.
 type ServerConfigFile struct {
-	Name            string   `yaml:"name,omitempty"`
-	Port            *int     `yaml:"port,omitempty"`
-	LogFile         string   `yaml:"log_file,omitempty"`
-	Debug           *bool    `yaml:"debug,omitempty"`
-	NoMDNS          *bool    `yaml:"no_mdns,omitempty"`
-	NoTUI           *bool    `yaml:"no_tui,omitempty"`
-	Audio           string   `yaml:"audio,omitempty"`
-	DiscoverClients *bool    `yaml:"discover_clients,omitempty"`
-	Daemon          *bool    `yaml:"daemon,omitempty"`
-	ControlToken    string   `yaml:"control_token,omitempty"`
-	MultiroomState  string   `yaml:"multiroom_state,omitempty"`
-	LibraryRoots    []string `yaml:"library_roots,omitempty"`
-	LibraryIndex    string   `yaml:"library_index,omitempty"`
+	Name            string `yaml:"name,omitempty"`
+	Port            *int   `yaml:"port,omitempty"`
+	LogFile         string `yaml:"log_file,omitempty"`
+	Debug           *bool  `yaml:"debug,omitempty"`
+	NoMDNS          *bool  `yaml:"no_mdns,omitempty"`
+	NoTUI           *bool  `yaml:"no_tui,omitempty"`
+	Audio           string `yaml:"audio,omitempty"`
+	DiscoverClients *bool  `yaml:"discover_clients,omitempty"`
+	Daemon          *bool  `yaml:"daemon,omitempty"`
+	ControlToken    string `yaml:"control_token,omitempty"`
+	MultiroomState  string `yaml:"multiroom_state,omitempty"`
+	// AllowInsecureControl must be true for the CLI to run without a
+	// control_token. Library callers may still construct internal handlers
+	// without a token for tests or embedded deployments.
+	AllowInsecureControl *bool    `yaml:"allow_insecure_control,omitempty"`
+	LibraryRoots         []string `yaml:"library_roots,omitempty"`
+	LibraryIndex         string   `yaml:"library_index,omitempty"`
+	// TrustedDevicesPath persists known native clients for the security API.
+	TrustedDevicesPath string `yaml:"trusted_devices_path,omitempty"`
 	// SecureIdentityPath persists the Curve25519 server identity used by the
 	// opt-in encrypted transport foundation. Empty keeps legacy plaintext
 	// behavior unchanged.
@@ -115,10 +121,13 @@ func (c *ServerConfigFile) AsStringMap() map[string]string {
 		m["daemon"] = strconv.FormatBool(*c.Daemon)
 	}
 	if c.ControlToken != "" {
-		m["control-token"] = c.ControlToken
+		m["control_token"] = c.ControlToken
 	}
 	if c.MultiroomState != "" {
-		m["multiroom-state"] = c.MultiroomState
+		m["multiroom_state"] = c.MultiroomState
+	}
+	if c.AllowInsecureControl != nil {
+		m["allow_insecure_control"] = strconv.FormatBool(*c.AllowInsecureControl)
 	}
 	if len(c.LibraryRoots) != 0 {
 		m["library_root"] = strings.Join(c.LibraryRoots, string(os.PathListSeparator))
@@ -126,8 +135,18 @@ func (c *ServerConfigFile) AsStringMap() map[string]string {
 	if c.LibraryIndex != "" {
 		m["library_index"] = c.LibraryIndex
 	}
+	if c.TrustedDevicesPath != "" {
+		m["trusted_devices_path"] = c.TrustedDevicesPath
+	}
 	if c.SecureIdentityPath != "" {
 		m["secure_identity_path"] = c.SecureIdentityPath
 	}
 	return m
+}
+
+func RequireControlTokenOrExplicitInsecure(controlToken string, allowInsecureControl bool) error {
+	if strings.TrimSpace(controlToken) != "" || allowInsecureControl {
+		return nil
+	}
+	return ErrInsecureControlNotAllowed
 }

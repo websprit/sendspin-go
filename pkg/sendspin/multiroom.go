@@ -34,6 +34,7 @@ const (
 	MultiroomCommandQueue           MultiroomCommandType = "queue.command"
 	MultiroomCommandSavePlaylist    MultiroomCommandType = "playlist.save"
 	MultiroomCommandDeletePlaylist  MultiroomCommandType = "playlist.delete"
+	multiroomCommandEnsureMembers   MultiroomCommandType = "internal.members.ensure"
 )
 
 type MultiroomEventType string
@@ -110,6 +111,12 @@ const (
 	PlaybackControlUnshuffle    PlaybackControl = "unshuffle"
 	PlaybackControlSeek         PlaybackControl = "seek"
 	PlaybackControlSeekRelative PlaybackControl = "seek_relative"
+	PlaybackControlVolume       PlaybackControl = "volume"
+	PlaybackControlVolumeRel    PlaybackControl = "volume_relative"
+	PlaybackControlMute         PlaybackControl = "mute"
+	PlaybackControlUnmute       PlaybackControl = "unmute"
+	PlaybackControlToggleMute   PlaybackControl = "toggle_mute"
+	PlaybackControlSwitch       PlaybackControl = "switch"
 )
 
 type MultiroomGroupSpec struct {
@@ -118,6 +125,8 @@ type MultiroomGroupSpec struct {
 	Source        SourceSpec    `json:"source,omitempty"`
 	Playlist      *PlaylistSpec `json:"playlist,omitempty"`
 	PlaybackState string        `json:"playback_state,omitempty"`
+	Volume        int           `json:"volume,omitempty"`
+	Muted         bool          `json:"muted,omitempty"`
 	Members       []string      `json:"members,omitempty"`
 	DSP           *DSPSpec      `json:"dsp,omitempty"`
 }
@@ -125,6 +134,7 @@ type MultiroomGroupSpec struct {
 type MultiroomSpeakerSnapshot struct {
 	ID                  string   `json:"id"`
 	GroupID             string   `json:"group_id"`
+	Roles               []string `json:"roles,omitempty"`
 	Name                string   `json:"name,omitempty"`
 	Online              bool     `json:"online"`
 	State               string   `json:"state,omitempty"`
@@ -142,6 +152,8 @@ type MultiroomGroupSnapshot struct {
 	Source        SourceSpec    `json:"source,omitempty"`
 	Playlist      *PlaylistSpec `json:"playlist,omitempty"`
 	PlaybackState string        `json:"playback_state"`
+	Volume        int           `json:"volume"`
+	Muted         bool          `json:"muted"`
 	PositionMS    int64         `json:"position_ms"`
 	Members       []string      `json:"members"`
 	DSP           DSPSpec       `json:"dsp"`
@@ -150,9 +162,17 @@ type MultiroomGroupSnapshot struct {
 type MultiroomSnapshot struct {
 	Revision       uint64                              `json:"revision"`
 	DefaultGroupID string                              `json:"default_group_id"`
+	PreviousGroups map[string]string                   `json:"previous_groups,omitempty"`
+	SwitchCycles   map[string]SwitchCycleState         `json:"switch_cycles,omitempty"`
 	NamedPlaylists map[string]PlaylistSpec             `json:"named_playlists"`
 	Groups         map[string]MultiroomGroupSnapshot   `json:"groups"`
 	Speakers       map[string]MultiroomSpeakerSnapshot `json:"speakers"`
+}
+
+type SwitchCycleState struct {
+	Signature string   `json:"signature"`
+	Groups    []string `json:"groups"`
+	Next      int      `json:"next"`
 }
 
 type MultiroomCommand struct {
@@ -165,6 +185,8 @@ type MultiroomCommand struct {
 	Topology           map[string][]string   `json:"topology,omitempty"`
 	Control            PlaybackControl       `json:"control,omitempty"`
 	PositionMS         *int64                `json:"position_ms,omitempty"`
+	Volume             *int                  `json:"volume,omitempty"`
+	VolumeRelative     *int                  `json:"volume_relative,omitempty"`
 	ResolvedPositionMS *int64                `json:"-"`
 	Queue              MultiroomQueueCommand `json:"queue,omitempty"`
 	PlaylistName       string                `json:"playlist_name,omitempty"`
@@ -194,6 +216,8 @@ type multiroomCoordinator struct {
 	namedPlaylists map[string]PlaylistSpec
 	groups         map[string]multiroomGroupState
 	speakers       map[string]MultiroomSpeakerSnapshot
+	previousGroups map[string]string
+	switchCycles   map[string]SwitchCycleState
 
 	history          []MultiroomEvent
 	historyLimit     int
@@ -210,6 +234,8 @@ type multiroomGroupState struct {
 	Source        SourceSpec
 	Playlist      *PlaylistSpec
 	PlaybackState string
+	Volume        int
+	Muted         bool
 	PositionMS    int64
 	Members       map[string]struct{}
 	DSP           DSPSpec
@@ -245,10 +271,12 @@ func NewMultiroomCoordinator(config MultiroomConfig) MultiroomCoordinator {
 				Members:       make(map[string]struct{}),
 			},
 		},
-		speakers:     make(map[string]MultiroomSpeakerSnapshot),
-		historyLimit: historyLimit,
-		idempotency:  make(map[string]multiroomIdempotencyRecord),
-		subs:         make(map[int]chan MultiroomEvent),
+		speakers:       make(map[string]MultiroomSpeakerSnapshot),
+		previousGroups: make(map[string]string),
+		switchCycles:   make(map[string]SwitchCycleState),
+		historyLimit:   historyLimit,
+		idempotency:    make(map[string]multiroomIdempotencyRecord),
+		subs:           make(map[int]chan MultiroomEvent),
 	}
 }
 
@@ -355,34 +383,26 @@ func (c *multiroomCoordinator) Subscribe(ctx context.Context, afterRevision uint
 func (c *multiroomCoordinator) applyLocked(cmd MultiroomCommand) (MultiroomEventType, string, error) {
 	switch cmd.Type {
 	case MultiroomCommandCreateGroup:
-		id := strings.TrimSpace(cmd.Group.ID)
-		if err := validateMultiroomID(id, "group id"); err != nil {
+		id, err := c.createGroupLocked(cmd.Group)
+		if err != nil {
 			return "", "", err
-		}
-		if _, exists := c.groups[id]; exists {
-			return "", "", fmt.Errorf("%w: group %q", ErrMultiroomAlreadyExists, id)
-		}
-		if err := validateGroupPatch(cmd.Group); err != nil {
-			return "", "", err
-		}
-		name := strings.TrimSpace(cmd.Group.Name)
-		if name == "" {
-			name = id
-		}
-		playback := strings.TrimSpace(cmd.Group.PlaybackState)
-		if playback == "" {
-			playback = "playing"
-		}
-		c.groups[id] = multiroomGroupState{
-			ID:            id,
-			Name:          name,
-			Source:        effectiveSource(cmd.Group.Source, cmd.Group.Playlist),
-			Playlist:      clonePlaylist(cmd.Group.Playlist),
-			PlaybackState: playback,
-			Members:       make(map[string]struct{}),
-			DSP:           dspSpecOrDefault(cmd.Group.DSP),
 		}
 		return MultiroomEventGroupCreated, id, nil
+
+	case multiroomCommandEnsureMembers:
+		id := strings.TrimSpace(cmd.GroupID)
+		if err := validateSpeakerList(cmd.Members); err != nil {
+			return "", "", err
+		}
+		if _, exists := c.groups[id]; !exists {
+			group := cmd.Group
+			group.ID = id
+			if _, err := c.createGroupLocked(group); err != nil {
+				return "", "", err
+			}
+		}
+		c.replaceMembersLocked(id, cmd.Members)
+		return MultiroomEventTopologyChanged, id, nil
 
 	case MultiroomCommandUpdateGroup:
 		id := strings.TrimSpace(cmd.GroupID)
@@ -427,7 +447,7 @@ func (c *multiroomCoordinator) applyLocked(cmd MultiroomCommand) (MultiroomEvent
 			control = PlaybackControlSeek
 			positionMS = cmd.ResolvedPositionMS
 		}
-		if err := applyPlaybackControl(&group, control, positionMS); err != nil {
+		if err := c.applyPlaybackControlLocked(&group, control, positionMS, cmd.Volume, cmd.VolumeRelative); err != nil {
 			return "", "", err
 		}
 		c.groups[id] = group
@@ -522,6 +542,34 @@ func (c *multiroomCoordinator) applyLocked(cmd MultiroomCommand) (MultiroomEvent
 	}
 }
 
+func (c *multiroomCoordinator) createGroupLocked(spec MultiroomGroupSpec) (string, error) {
+	id := strings.TrimSpace(spec.ID)
+	if err := validateMultiroomID(id, "group id"); err != nil {
+		return "", err
+	}
+	if _, exists := c.groups[id]; exists {
+		return "", fmt.Errorf("%w: group %q", ErrMultiroomAlreadyExists, id)
+	}
+	if err := validateGroupPatch(spec); err != nil {
+		return "", err
+	}
+	name := strings.TrimSpace(spec.Name)
+	if name == "" {
+		name = id
+	}
+	playback := strings.TrimSpace(spec.PlaybackState)
+	if playback == "" {
+		playback = "playing"
+	}
+	c.groups[id] = multiroomGroupState{
+		ID: id, Name: name, Source: effectiveSource(spec.Source, spec.Playlist),
+		Playlist: clonePlaylist(spec.Playlist), PlaybackState: playback,
+		Volume: clampInt(spec.Volume, 0, 100), Muted: spec.Muted,
+		Members: make(map[string]struct{}), DSP: dspSpecOrDefault(spec.DSP),
+	}
+	return id, nil
+}
+
 func (c *multiroomCoordinator) replaceMembersLocked(groupID string, members []string) {
 	normalized := normalizeSpeakerIDs(members)
 	memberSet := make(map[string]struct{}, len(normalized))
@@ -592,6 +640,8 @@ func (c *multiroomCoordinator) snapshotLocked() MultiroomSnapshot {
 			Source:        group.Source,
 			Playlist:      clonePlaylist(group.Playlist),
 			PlaybackState: group.PlaybackState,
+			Volume:        group.Volume,
+			Muted:         group.Muted,
 			PositionMS:    group.PositionMS,
 			Members:       sortedSet(group.Members),
 			DSP:           dspSpecOrDefault(&group.DSP),
@@ -603,6 +653,8 @@ func (c *multiroomCoordinator) snapshotLocked() MultiroomSnapshot {
 	return MultiroomSnapshot{
 		Revision:       c.revision,
 		DefaultGroupID: c.defaultGroupID,
+		PreviousGroups: cloneStringMap(c.previousGroups),
+		SwitchCycles:   cloneSwitchCycles(c.switchCycles),
 		NamedPlaylists: namedPlaylists,
 		Groups:         groups,
 		Speakers:       speakers,
@@ -681,7 +733,7 @@ func (c *multiroomCoordinator) restoreSnapshot(snapshot MultiroomSnapshot) error
 		if err := validateGroupPatch(MultiroomGroupSpec{Source: group.Source, Playlist: group.Playlist, PlaybackState: playback, DSP: &group.DSP}); err != nil {
 			return err
 		}
-		groups[id] = multiroomGroupState{ID: id, Name: group.Name, Source: effectiveSource(group.Source, group.Playlist), Playlist: clonePlaylist(group.Playlist), PlaybackState: playback, PositionMS: group.PositionMS, Members: members, DSP: dspSpecOrDefault(&group.DSP)}
+		groups[id] = multiroomGroupState{ID: id, Name: group.Name, Source: effectiveSource(group.Source, group.Playlist), Playlist: clonePlaylist(group.Playlist), PlaybackState: playback, Volume: clampInt(group.Volume, 0, 100), Muted: group.Muted, PositionMS: group.PositionMS, Members: members, DSP: dspSpecOrDefault(&group.DSP)}
 	}
 	speakers := make(map[string]MultiroomSpeakerSnapshot, len(snapshot.Speakers))
 	for id, speaker := range snapshot.Speakers {
@@ -709,10 +761,41 @@ func (c *multiroomCoordinator) restoreSnapshot(snapshot MultiroomSnapshot) error
 	c.namedPlaylists = namedPlaylists
 	c.groups = groups
 	c.speakers = speakers
+	c.previousGroups = cloneStringMap(snapshot.PreviousGroups)
+	if c.previousGroups == nil {
+		c.previousGroups = make(map[string]string)
+	}
+	c.switchCycles = cloneSwitchCycles(snapshot.SwitchCycles)
+	if c.switchCycles == nil {
+		c.switchCycles = make(map[string]SwitchCycleState)
+	}
 	c.history = nil
 	c.idempotency = make(map[string]multiroomIdempotencyRecord)
 	c.idempotencyOrder = nil
 	return nil
+}
+
+func cloneStringMap(values map[string]string) map[string]string {
+	if values == nil {
+		return nil
+	}
+	out := make(map[string]string, len(values))
+	for key, value := range values {
+		out[key] = value
+	}
+	return out
+}
+
+func cloneSwitchCycles(values map[string]SwitchCycleState) map[string]SwitchCycleState {
+	if values == nil {
+		return nil
+	}
+	out := make(map[string]SwitchCycleState, len(values))
+	for key, value := range values {
+		value.Groups = append([]string(nil), value.Groups...)
+		out[key] = value
+	}
+	return out
 }
 
 func sameIdempotentCommand(a, b MultiroomCommand) bool {
@@ -981,7 +1064,7 @@ func currentIndexAfterQueueMove(current, from, to int) int {
 	return current
 }
 
-func applyPlaybackControl(group *multiroomGroupState, control PlaybackControl, positionMS *int64) error {
+func (c *multiroomCoordinator) applyPlaybackControlLocked(group *multiroomGroupState, control PlaybackControl, positionMS *int64, volume *int, volumeRelative *int) error {
 	switch control {
 	case PlaybackControlPlay:
 		group.PlaybackState = "playing"
@@ -1005,6 +1088,32 @@ func applyPlaybackControl(group *multiroomGroupState, control PlaybackControl, p
 			target = 0
 		}
 		group.PositionMS = target
+		return nil
+	case PlaybackControlVolume:
+		if volume == nil {
+			return fmt.Errorf("%w: volume is required for %q", ErrMultiroomInvalidCommand, control)
+		}
+		if *volume < 0 || *volume > 100 {
+			return fmt.Errorf("%w: volume must be between 0 and 100", ErrMultiroomInvalidCommand)
+		}
+		c.applyGroupVolumeLocked(group, *volume)
+		return nil
+	case PlaybackControlVolumeRel:
+		if volumeRelative == nil {
+			return fmt.Errorf("%w: volume_relative is required for %q", ErrMultiroomInvalidCommand, control)
+		}
+		c.applyGroupVolumeLocked(group, clampInt(c.currentGroupVolumeLocked(group)+*volumeRelative, 0, 100))
+		return nil
+	case PlaybackControlMute:
+		c.applyGroupMuteLocked(group, true)
+		return nil
+	case PlaybackControlUnmute:
+		c.applyGroupMuteLocked(group, false)
+		return nil
+	case PlaybackControlToggleMute:
+		c.applyGroupMuteLocked(group, !group.Muted)
+		return nil
+	case PlaybackControlSwitch:
 		return nil
 	}
 	if group.Playlist == nil || len(group.Playlist.Tracks) == 0 {
@@ -1053,6 +1162,127 @@ func applyPlaybackControl(group *multiroomGroupState, control PlaybackControl, p
 	group.Playlist = playlist
 	group.Source = effectiveSource(group.Source, playlist)
 	return nil
+}
+
+func (c *multiroomCoordinator) applyGroupVolumeLocked(group *multiroomGroupState, target int) {
+	target = clampInt(target, 0, 100)
+	members := c.playerMembersLocked(group)
+	if len(members) == 0 {
+		group.Volume = target
+		return
+	}
+	current := c.currentGroupVolumeLocked(group)
+	delta := target - current
+	total := 0
+	for _, speakerID := range members {
+		speaker := c.speakers[speakerID]
+		speaker.Volume = clampInt(speaker.Volume+delta, 0, 100)
+		c.speakers[speakerID] = speaker
+		total += speaker.Volume
+	}
+	wantedTotal := target * len(members)
+	remaining := wantedTotal - total
+	for remaining != 0 {
+		changed := false
+		for _, speakerID := range members {
+			if remaining == 0 {
+				break
+			}
+			speaker := c.speakers[speakerID]
+			switch {
+			case remaining > 0 && speaker.Volume < 100:
+				step := minInt(remaining, 100-speaker.Volume)
+				speaker.Volume += step
+				remaining -= step
+				changed = true
+			case remaining < 0 && speaker.Volume > 0:
+				step := minInt(-remaining, speaker.Volume)
+				speaker.Volume -= step
+				remaining += step
+				changed = true
+			}
+			c.speakers[speakerID] = speaker
+		}
+		if !changed {
+			break
+		}
+	}
+	group.Volume = target
+}
+
+func (c *multiroomCoordinator) currentGroupVolumeLocked(group *multiroomGroupState) int {
+	members := c.playerMembersLocked(group)
+	if len(members) == 0 {
+		return group.Volume
+	}
+	sum := 0
+	count := 0
+	for _, speakerID := range members {
+		speaker, ok := c.speakers[speakerID]
+		if !ok {
+			continue
+		}
+		sum += speaker.Volume
+		count++
+	}
+	if count == 0 {
+		return group.Volume
+	}
+	return (sum + count/2) / count
+}
+
+func (c *multiroomCoordinator) applyGroupMuteLocked(group *multiroomGroupState, muted bool) {
+	for _, speakerID := range c.playerMembersLocked(group) {
+		speaker := c.speakers[speakerID]
+		speaker.Muted = muted
+		c.speakers[speakerID] = speaker
+	}
+	group.Muted = muted
+}
+
+func (c *multiroomCoordinator) refreshGroupControlsLocked(groupID string) {
+	group, exists := c.groups[groupID]
+	if !exists {
+		return
+	}
+	members := c.playerMembersLocked(&group)
+	if len(members) == 0 {
+		return
+	}
+	total := 0
+	allMuted := true
+	for _, speakerID := range members {
+		speaker := c.speakers[speakerID]
+		total += speaker.Volume
+		allMuted = allMuted && speaker.Muted
+	}
+	group.Volume = (total + len(members)/2) / len(members)
+	group.Muted = allMuted
+	c.groups[groupID] = group
+}
+
+func (c *multiroomCoordinator) playerMembersLocked(group *multiroomGroupState) []string {
+	members := make([]string, 0, len(group.Members))
+	for _, speakerID := range sortedSet(group.Members) {
+		speaker, exists := c.speakers[speakerID]
+		if exists && speakerHasRole(speaker, "player") {
+			members = append(members, speakerID)
+		}
+	}
+	return members
+}
+
+func speakerHasRole(speaker MultiroomSpeakerSnapshot, role string) bool {
+	// Snapshots written before roles were persisted only contained players.
+	if len(speaker.Roles) == 0 {
+		return role == "player"
+	}
+	for _, advertised := range speaker.Roles {
+		if advertised == role || strings.HasPrefix(advertised, role+"@") {
+			return true
+		}
+	}
+	return false
 }
 
 func playlistFinished(playlist *PlaylistSpec) bool {
@@ -1157,4 +1387,11 @@ func sortedTopologyGroupIDs(topology map[string][]string) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }

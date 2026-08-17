@@ -346,6 +346,16 @@ A fully-commented starter file lives at [`dist/config/server.example.yaml`](dist
 
 **Value precedence**, for every flag: CLI > `SENDSPIN_SERVER_<UPPER_SNAKE>` env > `server.yaml` > built-in default.
 
+The server requires `control_token` at startup. For an isolated development
+LAN only, `allow_insecure_control: true` explicitly opts out; do not expose that
+configuration outside the trusted LAN. `trusted_devices_path` enables the
+authenticated `/api/v1/security` inventory and removal API.
+
+For a NAS library, configure one or more `library_roots` plus `library_index`.
+Refreshes are incremental, report damaged files without aborting the scan, mark
+SHA-256 duplicates, and index MP3, FLAC, WAV, M4A, AAC, ALAC, OGG, and Opus.
+Playback of M4A/AAC/ALAC/OGG/Opus requires `ffmpeg` on the server.
+
 #### Running under systemd
 
 `make install-daemon` installs both `sendspin-player` and `sendspin-server` as systemd units. To install only one side:

@@ -246,6 +246,56 @@ func TestControlAPI_SeekControls(t *testing.T) {
 	}
 }
 
+func TestControlAPI_GroupVolumeAndMuteControls(t *testing.T) {
+	handler := newControlAPITestHandler(t, "")
+
+	resp := controlAPIRequest(t, handler, http.MethodPost, "/api/v1/groups/default/control", `{"command":"volume","volume":64}`, nil)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("volume status = %d, body %s", resp.Code, resp.Body.String())
+	}
+	var result MultiroomResult
+	if err := json.Unmarshal(resp.Body.Bytes(), &result); err != nil {
+		t.Fatalf("decode volume result: %v", err)
+	}
+	if got := result.Snapshot.Groups["default"].Volume; got != 64 {
+		t.Fatalf("volume = %d, want 64", got)
+	}
+
+	resp = controlAPIRequest(t, handler, http.MethodPost, "/api/v1/groups/default/control", `{"command":"volume_relative","volume_relative":-9}`, nil)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("volume_relative status = %d, body %s", resp.Code, resp.Body.String())
+	}
+	if err := json.Unmarshal(resp.Body.Bytes(), &result); err != nil {
+		t.Fatalf("decode volume_relative result: %v", err)
+	}
+	if got := result.Snapshot.Groups["default"].Volume; got != 55 {
+		t.Fatalf("relative volume = %d, want 55", got)
+	}
+
+	resp = controlAPIRequest(t, handler, http.MethodPost, "/api/v1/groups/default/control", `{"command":"mute"}`, nil)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("mute status = %d, body %s", resp.Code, resp.Body.String())
+	}
+	if err := json.Unmarshal(resp.Body.Bytes(), &result); err != nil {
+		t.Fatalf("decode mute result: %v", err)
+	}
+	if !result.Snapshot.Groups["default"].Muted {
+		t.Fatal("group was not muted")
+	}
+
+	for _, body := range []string{
+		`{"command":"volume"}`,
+		`{"command":"volume","volume":101}`,
+		`{"command":"volume_relative"}`,
+		`{"command":"mute","volume":20}`,
+	} {
+		resp = controlAPIRequest(t, handler, http.MethodPost, "/api/v1/groups/default/control", body, nil)
+		if resp.Code != http.StatusBadRequest {
+			t.Fatalf("body %s status = %d, want 400, response %s", body, resp.Code, resp.Body.String())
+		}
+	}
+}
+
 func TestControlAPI_PositionCanOnlyChangeThroughSeekControl(t *testing.T) {
 	handler := newControlAPITestHandler(t, "")
 	resp := controlAPIRequest(t, handler, http.MethodPost, "/api/v1/groups", `{"id":"kitchen","source":{"uri":"song.mp3"}}`, nil)
@@ -309,6 +359,65 @@ func TestControlAPI_RequiresBearerTokenWhenConfigured(t *testing.T) {
 	resp = controlAPIRequest(t, handler, http.MethodGet, "/api/v1/snapshot", "", map[string]string{"Authorization": "Bearer secret-token"})
 	if resp.Code != http.StatusOK {
 		t.Fatalf("authorized status = %d, body %s", resp.Code, resp.Body.String())
+	}
+}
+
+func TestControlAPI_SecurityRequiresBearerTokenAndListsTrustedDevices(t *testing.T) {
+	store := NewMemoryTrustedDeviceStore()
+	now := time.Now().UTC()
+	if err := store.TrustDevice(context.Background(), TrustedDevice{
+		ClientID:   "speaker-a",
+		Name:       "Kitchen",
+		TrustLevel: "native",
+		CreatedAt:  now,
+		LastSeenAt: now,
+	}); err != nil {
+		t.Fatalf("trust device: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	registerControlAPIWithSecurityStore(mux, NewMultiroomCoordinator(MultiroomConfig{DefaultGroupID: "default"}), "secret-token", store)
+
+	resp := controlAPIRequest(t, mux, http.MethodGet, "/api/v1/security", "", nil)
+	if resp.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthorized security status = %d, body %s", resp.Code, resp.Body.String())
+	}
+
+	resp = controlAPIRequest(t, mux, http.MethodGet, "/api/v1/security", "", map[string]string{"Authorization": "Bearer secret-token"})
+	if resp.Code != http.StatusOK {
+		t.Fatalf("security status = %d, body %s", resp.Code, resp.Body.String())
+	}
+	var body struct {
+		TrustedDevices []TrustedDevice `json:"trusted_devices"`
+	}
+	if err := json.Unmarshal(resp.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode security response: %v", err)
+	}
+	if len(body.TrustedDevices) != 1 || body.TrustedDevices[0].ClientID != "speaker-a" || body.TrustedDevices[0].Name != "Kitchen" {
+		t.Fatalf("trusted devices = %+v", body.TrustedDevices)
+	}
+}
+
+func TestControlAPI_SecurityDeletesTrustedDevice(t *testing.T) {
+	store := NewMemoryTrustedDeviceStore()
+	now := time.Now().UTC()
+	if err := store.TrustDevice(context.Background(), TrustedDevice{ClientID: "speaker-a", Name: "Kitchen", TrustLevel: "native", CreatedAt: now, LastSeenAt: now}); err != nil {
+		t.Fatalf("trust device: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	registerControlAPIWithSecurityStore(mux, NewMultiroomCoordinator(MultiroomConfig{DefaultGroupID: "default"}), "secret-token", store)
+
+	resp := controlAPIRequest(t, mux, http.MethodDelete, "/api/v1/security/trusted-devices/speaker-a", "", map[string]string{"Authorization": "Bearer secret-token"})
+	if resp.Code != http.StatusNoContent {
+		t.Fatalf("delete status = %d, body %s", resp.Code, resp.Body.String())
+	}
+	devices, err := store.ListTrustedDevices(context.Background())
+	if err != nil {
+		t.Fatalf("list after delete: %v", err)
+	}
+	if len(devices) != 0 {
+		t.Fatalf("devices after delete = %+v", devices)
 	}
 }
 
@@ -450,6 +559,22 @@ func TestControlAPI_SpeakerControlDispatchesSupportedCommand(t *testing.T) {
 	}
 	if got := coordinator.sent[0]; got.speakerID != "speaker-a" || got.command.Command != "volume" || got.command.Volume != 42 {
 		t.Fatalf("sent command = %+v, want volume 42 for speaker-a", got)
+	}
+}
+
+func TestControlAPI_SwitchSpeakerGroupUsesDedicatedEndpoint(t *testing.T) {
+	handler, coordinator := newSpeakerControlAPITestHandler(t, MultiroomSnapshot{
+		Revision: 7, DefaultGroupID: "default",
+		Groups:   map[string]MultiroomGroupSnapshot{"default": {ID: "default", Members: []string{"speaker-a"}}},
+		Speakers: map[string]MultiroomSpeakerSnapshot{"speaker-a": {ID: "speaker-a", Online: true, GroupID: "default", Roles: []string{"player@v1"}}},
+	})
+
+	resp := controlAPIRequest(t, handler, http.MethodPost, "/api/v1/speakers/speaker-a/switch-group", `{}`, nil)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("switch status = %d, body %s", resp.Code, resp.Body.String())
+	}
+	if coordinator.switched != "speaker-a" {
+		t.Fatalf("switched speaker = %q, want speaker-a", coordinator.switched)
 	}
 }
 
@@ -639,6 +764,40 @@ func TestControlAPI_SpeakerControlSendsServerCommandToConnectedPlayer(t *testing
 	}
 }
 
+func TestServerWebSocketRejectsCrossOriginBrowser(t *testing.T) {
+	server, err := NewServer(ServerConfig{
+		Port:   0,
+		Name:   "Origin Test Server",
+		Source: NewTestTone(48000, 2),
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	errChan := make(chan error, 1)
+	go func() {
+		errChan <- server.Start()
+	}()
+	t.Cleanup(func() {
+		server.Stop()
+		if err := <-errChan; err != nil {
+			t.Errorf("server shutdown: %v", err)
+		}
+	})
+
+	port := waitForServerPort(t, server)
+	headers := http.Header{"Origin": []string{"http://evil.example"}}
+	conn, resp, err := websocket.DefaultDialer.Dial(fmt.Sprintf("ws://localhost:%d/sendspin", port), headers)
+	if conn != nil {
+		_ = conn.Close()
+	}
+	if err == nil {
+		t.Fatal("cross-origin websocket dial succeeded")
+	}
+	if resp == nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-origin response = %#v, err = %v; want 403", resp, err)
+	}
+}
+
 func TestControlAPI_WebSocketReplaysEventsAfterRevision(t *testing.T) {
 	mux := http.NewServeMux()
 	coordinator := NewMultiroomCoordinator(MultiroomConfig{DefaultGroupID: "default"})
@@ -702,6 +861,12 @@ func controlAPIRequest(t *testing.T, handler http.Handler, method, target, body 
 type fakeSpeakerControlCoordinator struct {
 	snapshot MultiroomSnapshot
 	sent     []fakeSpeakerControlSend
+	switched string
+}
+
+func (f *fakeSpeakerControlCoordinator) SwitchSpeakerGroup(_ context.Context, speakerID string) (MultiroomResult, error) {
+	f.switched = speakerID
+	return MultiroomResult{Revision: f.snapshot.Revision, Snapshot: f.snapshot}, nil
 }
 
 type fakeSnapshotCoordinator struct {

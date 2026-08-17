@@ -42,12 +42,16 @@ func controllerStateFrom(t *testing.T, msg interface{}) *protocol.ControllerStat
 func TestControllerRole_HandleCommand(t *testing.T) {
 	var received string
 	var receivedClient *ServerClient
+	var receivedCommand protocol.ControllerCommand
 
 	ctrl := NewControllerRole(ControllerConfig{
 		SupportedCommands: []string{"next", "previous"},
 		OnCommand: func(c *ServerClient, command string) {
 			receivedClient = c
 			received = command
+		},
+		OnControllerCommand: func(_ *ServerClient, command protocol.ControllerCommand) {
+			receivedCommand = command
 		},
 	})
 
@@ -63,6 +67,26 @@ func TestControllerRole_HandleCommand(t *testing.T) {
 	}
 	if receivedClient == nil || receivedClient.ID() != "c1" {
 		t.Error("OnCommand did not receive the correct client")
+	}
+	if receivedCommand.Command != "next" {
+		t.Errorf("OnControllerCommand command = %+v, want next", receivedCommand)
+	}
+}
+
+func TestControllerRole_HandleCommandPassesParameters(t *testing.T) {
+	var received protocol.ControllerCommand
+	ctrl := NewControllerRole(ControllerConfig{
+		OnControllerCommand: func(_ *ServerClient, command protocol.ControllerCommand) {
+			received = command
+		},
+	})
+
+	err := ctrl.HandleMessage(&ServerClient{id: "c1"}, json.RawMessage(`{"command":"volume_relative","volume_relative":-12}`))
+	if err != nil {
+		t.Fatalf("HandleMessage: %v", err)
+	}
+	if received.Command != "volume_relative" || received.VolumeRelative == nil || *received.VolumeRelative != -12 {
+		t.Fatalf("received command = %+v, want volume_relative -12", received)
 	}
 }
 
@@ -146,7 +170,7 @@ func TestControllerRole_DefaultRepeatOff(t *testing.T) {
 }
 
 func TestControllerRole_OnClientJoinIncludesRepeatShuffle(t *testing.T) {
-	ctrl := NewControllerRole(ControllerConfig{SupportedCommands: []string{"repeat_all", "shuffle"}})
+	ctrl := NewControllerRole(ControllerConfig{SupportedCommands: []string{"repeat_all", "shuffle"}, Volume: 77, Muted: true, PositionMS: 12000, SeekMaxMS: 90000})
 	ctrl.SetRepeat("all") // no group wired → state updates, no broadcast
 	ctrl.SetShuffle(true)
 
@@ -166,6 +190,9 @@ func TestControllerRole_OnClientJoinIncludesRepeatShuffle(t *testing.T) {
 	}
 	if !cs.Shuffle {
 		t.Error("join controller state Shuffle = false, want true")
+	}
+	if cs.Volume != 77 || !cs.Muted || cs.PositionMS != 12000 || cs.SeekMaxMS != 90000 {
+		t.Errorf("join controller state transport fields = %+v", cs)
 	}
 }
 
