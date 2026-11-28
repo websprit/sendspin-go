@@ -14,32 +14,66 @@ import (
 func (s *Server) streamAudio() {
 	log.Printf("Audio streaming started")
 
-	ticker := time.NewTicker(time.Duration(ChunkDurationMs) * time.Millisecond)
-	defer ticker.Stop()
+	const (
+		chunkDurationUs = int64(ChunkDurationMs) * 1000
+		maxCatchupBurst = 4
+	)
+	nextTickUs := s.getClockMicros()
+	timer := time.NewTimer(time.Duration(chunkDurationUs) * time.Microsecond)
+	defer timer.Stop()
 
 	for {
-		select {
-		case <-ticker.C:
-			s.generateAndSendChunk()
-		case <-s.stopChan:
-			log.Printf("Audio streaming stopping")
-			return
+		nowUs := s.getClockMicros()
+		if nowUs < nextTickUs {
+			waitUs := nextTickUs - nowUs
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(time.Duration(waitUs) * time.Microsecond)
+			select {
+			case <-timer.C:
+			case <-s.stopChan:
+				log.Printf("Audio streaming stopping")
+				return
+			}
+			nowUs = s.getClockMicros()
+		} else {
+			select {
+			case <-s.stopChan:
+				log.Printf("Audio streaming stopping")
+				return
+			default:
+			}
+		}
+
+		// If the host paused for a long sleep (>4 chunks), re-anchor cleanly instead of
+		// bursting dozens of stale audio chunks at once.
+		if nowUs-nextTickUs > maxCatchupBurst*chunkDurationUs {
+			nextTickUs = nowUs
+		}
+
+		for burst := 0; burst < maxCatchupBurst && nextTickUs <= nowUs; burst++ {
+			s.generateAndSendChunkAt(nextTickUs)
+			nextTickUs += chunkDurationUs
 		}
 	}
 }
 
 func (s *Server) generateAndSendChunk() {
-	// Timestamp invariants — do not weaken without re-analysis:
-	//   1. playbackTime is sampled fresh from the monotonic clock on every
-	//      tick. It is NOT a running counter like `pending += chunkDurationUs`.
-	//   2. ChunkDurationMs × sampleRate must divide evenly by 1000 at every
-	//      supported rate. At 20ms this holds: 44.1k→882, 48k→960, 88.2k→1764,
-	//      96k→1920. At 25ms, 44.1k→1102.5 (fractional) — do NOT change the
-	//      constant without also re-working the chunk-size/sample math.
-	// Weakening either invariant re-introduces the drift class described in
-	// aiosendspin#217 (500ms cliff after ~17 minutes at 44.1k/25ms). See also
-	// issue #91 for converting the linear resampler to integer-rational math.
-	currentTime := s.getClockMicros()
+	s.generateAndSendChunkAt(s.getClockMicros())
+}
+
+func (s *Server) generateAndSendChunkAt(currentTime int64) {
+	// Timestamp invariants:
+	//   1. Each groupRuntime advances playbackTime using an exact rational frame counter
+	//      anchored to CLOCK_MONOTONIC_RAW (anchor + totalFrames * 1_000_000 / sampleRate),
+	//      eliminating both OS timer-wakeup timestamp jumps (>5ms hard-sync glitches) and
+	//      cumulative integer rounding drift (aiosendspin#217 at 44.1kHz).
+	//   2. ChunkDurationMs × sampleRate divides evenly by 1000 at every supported rate
+	//      (20ms: 44.1k->882, 48k->960, 88.2k->1764, 96k->1920).
 	s.runtimesMu.RLock()
 	runtimes := make([]*groupRuntime, 0, len(s.runtimes))
 	for _, runtime := range s.runtimes {

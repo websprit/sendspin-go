@@ -33,6 +33,10 @@ type groupRuntime struct {
 	suppressCrossfade        bool
 	sharedOpus               *sharedOpusPool
 	slowClientMaxDrops       int
+	timelineActive           bool
+	timelineAnchorUs         int64
+	timelineFrames           int64
+	timelineSampleRate       int
 }
 
 func newGroupRuntime(id, name string, sourceSpec SourceSpec, source AudioSource, clockMicros func() int64, controllerConfig *ControllerConfig) *groupRuntime {
@@ -81,6 +85,7 @@ func (r *groupRuntime) streamAt(currentTime int64, debug bool) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed || r.group.PlaybackState() != "playing" {
+		r.timelineActive = false
 		return false
 	}
 
@@ -92,8 +97,28 @@ func (r *groupRuntime) streamAt(currentTime int64, debug bool) bool {
 		}
 	}
 	playAheadMs := computePlayAheadMs(availablePlayers, r.source.SampleRate(), r.source.Channels())
-	playbackTime := currentTime + int64(playAheadMs)*1000
-	chunkSamples := (r.source.SampleRate() * ChunkDurationMs) / 1000
+	targetPlaybackTime := currentTime + int64(playAheadMs)*1000
+	sampleRate := r.source.SampleRate()
+	const maxTimelineSkewUs = 150_000 // Re-anchor only after large jumps (pause/seek/sleep), never on OS timer jitter.
+	if !r.timelineActive || r.timelineSampleRate != sampleRate || sampleRate <= 0 {
+		r.timelineActive = true
+		r.timelineAnchorUs = targetPlaybackTime
+		r.timelineFrames = 0
+		r.timelineSampleRate = sampleRate
+	}
+	playbackTime := targetPlaybackTime
+	if sampleRate > 0 {
+		idealPlaybackTime := r.timelineAnchorUs + (r.timelineFrames*1_000_000)/int64(sampleRate)
+		skew := targetPlaybackTime - idealPlaybackTime
+		if skew > maxTimelineSkewUs || skew < -maxTimelineSkewUs {
+			r.timelineAnchorUs = targetPlaybackTime
+			r.timelineFrames = 0
+			playbackTime = targetPlaybackTime
+		} else {
+			playbackTime = idealPlaybackTime
+		}
+	}
+	chunkSamples := (sampleRate * ChunkDurationMs) / 1000
 	totalSamples := chunkSamples * r.source.Channels()
 	chunkStartMS := int64(0)
 	hasChunkStartMS := false
@@ -149,6 +174,9 @@ func (r *groupRuntime) streamAt(currentTime int64, debug bool) bool {
 		return false
 	}
 	r.readErrors = 0
+	if r.source.Channels() > 0 {
+		r.timelineFrames += int64(n / r.source.Channels())
+	}
 	processed := false
 	samples, processed = r.applyCrossfadeLocked(samples[:n], chunkStartMS, hasChunkStartMS)
 	if !processed {

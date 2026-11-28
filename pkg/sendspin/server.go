@@ -496,6 +496,13 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleConnection(conn *websocket.Conn) (retry bool) {
 	defer conn.Close()
 	conn.SetReadLimit(1 << 20) // 1MB
+	// Keep per-client TCP send buffer bounded (~32 KB, ~1s of 256 kbps Opus) so a
+	// stalled Wi-Fi speaker surfaces backpressure to sendChan within seconds instead
+	// of silently queueing hundreds of KB in the kernel socket buffer.
+	if tcpConn, ok := conn.NetConn().(*net.TCPConn); ok {
+		_ = tcpConn.SetNoDelay(true)
+		_ = tcpConn.SetWriteBuffer(32 * 1024)
+	}
 
 	s.shutdownMu.RLock()
 	if s.isShutdown {
@@ -643,7 +650,7 @@ func (s *Server) clientWriter(c *ServerClient) {
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 
-	const writeDeadline = 10 * time.Second
+	const writeDeadline = 4 * time.Second
 
 	for {
 		select {
@@ -652,6 +659,7 @@ func (s *Server) clientWriter(c *ServerClient) {
 			case []byte:
 				c.conn.SetWriteDeadline(time.Now().Add(writeDeadline))
 				if err := c.conn.WriteMessage(websocket.BinaryMessage, v); err != nil {
+					c.evictSlowClient(fmt.Sprintf("websocket binary write failed: %v", err))
 					return
 				}
 			default:
@@ -661,12 +669,14 @@ func (s *Server) clientWriter(c *ServerClient) {
 				}
 				c.conn.SetWriteDeadline(time.Now().Add(writeDeadline))
 				if err := c.conn.WriteMessage(websocket.TextMessage, data); err != nil {
+					c.evictSlowClient(fmt.Sprintf("websocket text write failed: %v", err))
 					return
 				}
 			}
 
 		case <-ticker.C:
-			if err := c.conn.WriteControl(websocket.PingMessage, []byte{}, time.Now().Add(10*time.Second)); err != nil {
+			if err := c.conn.WriteControl(websocket.PingMessage, []byte{}, time.Now().Add(writeDeadline)); err != nil {
+				c.evictSlowClient(fmt.Sprintf("websocket ping write failed: %v", err))
 				return
 			}
 

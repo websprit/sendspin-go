@@ -132,10 +132,12 @@ func (p *sharedOpusPool) encodeChunk(sourceRate, sourceChannels, targetChannels,
 
 	desired := targetOpusBitrate(targetChannels, activeMembers, lane.degraded)
 	if desired != lane.currentBitrate {
+		prev := lane.currentBitrate
 		if err := lane.encoder.SetBitrate(desired); err != nil {
-			log.Printf("Shared Opus encoder bitrate update (%d -> %d bps) failed: %v", lane.currentBitrate, desired, err)
+			log.Printf("Shared Opus encoder bitrate update (%d -> %d bps) failed: %v", prev, desired, err)
 		} else {
 			lane.currentBitrate = desired
+			log.Printf("Shared Opus encoder (%dch) bitrate updated: %d -> %d bps (members=%d, degraded=%v)", targetChannels, prev, desired, activeMembers, lane.degraded)
 		}
 	}
 
@@ -170,8 +172,10 @@ func (p *sharedOpusPool) observeBackpressure(targetChannels int, hadBackpressure
 			lane.degraded = true
 			fallback := targetOpusBitrate(targetChannels, 1, true)
 			if fallback != lane.currentBitrate {
+				prev := lane.currentBitrate
 				if err := lane.encoder.SetBitrate(fallback); err == nil {
 					lane.currentBitrate = fallback
+					log.Printf("Shared Opus encoder (%dch) backpressure fallback: %d -> %d bps", targetChannels, prev, fallback)
 				}
 			}
 		}
@@ -183,6 +187,7 @@ func (p *sharedOpusPool) observeBackpressure(targetChannels int, hadBackpressure
 		if lane.cleanTicks >= p.recoveryTicks {
 			lane.degraded = false
 			lane.cleanTicks = 0
+			log.Printf("Shared Opus encoder (%dch) backpressure cleared after %d clean ticks", targetChannels, p.recoveryTicks)
 		}
 	}
 }
