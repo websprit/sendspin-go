@@ -472,6 +472,71 @@ func (r *groupRuntime) notifyStreamEnd() {
 	}
 }
 
+// setPlaybackState atomically transitions the group's playback state and
+// synchronizes active player streams under r.mu so audio chunk ticks cannot
+// interleave across stream/end or before stream/start:
+//   - playing -> paused/stopped: sends stream/end to active players, resets
+//     per-client player codec/buffer state and shared Opus history so speakers
+//     stop immediately without draining play-ahead buffers or causing DAC xruns.
+//   - paused/stopped -> playing: re-negotiates and sends stream/start to every
+//     attached player before opening the streamAt gate on a freshly anchored
+//     timeline.
+func (r *groupRuntime) setPlaybackState(state string) {
+	if state == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return
+	}
+	prev := r.group.PlaybackState()
+	if prev == state {
+		return
+	}
+
+	r.timelineActive = false
+	r.timelineFrames = 0
+
+	if state != "playing" {
+		r.group.SetPlaybackState(state)
+		if r.sharedOpus != nil {
+			r.sharedOpus.Close()
+		}
+		groupID := r.group.ID()
+		for _, c := range r.group.Clients() {
+			if !c.HasRole("player") {
+				continue
+			}
+			c.mu.Lock()
+			if c.groupID == groupID && c.codec != "" {
+				_ = c.Send("stream/end", protocol.StreamEnd{Roles: []string{"player"}})
+				resetPlayerStreamLocked(c)
+			}
+			c.mu.Unlock()
+		}
+		return
+	}
+
+	if playerRole, ok := r.group.GetRole("player").(*PlayerGroupRole); ok && r.source != nil {
+		sampleRate := r.source.SampleRate()
+		pool := r.sharedOpus
+		var ensureShared func(int) error
+		if pool != nil {
+			ensureShared = func(channels int) error {
+				_, err := pool.ensureLane(sampleRate, channels)
+				return err
+			}
+		}
+		for _, c := range r.group.Clients() {
+			if c.HasRole("player") && c.Available() && c.Codec() == "" {
+				playerRole.startClientStream(c, sampleRate, ensureShared)
+			}
+		}
+	}
+	r.group.SetPlaybackState("playing")
+}
+
 func (r *groupRuntime) setPreloadedSource(spec SourceSpec, source AudioSource) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -671,7 +736,7 @@ func transitionClientGroup(c *ServerClient, groupID string, sendStreamEnd bool) 
 	c.groupGeneration++
 }
 
-func resetClientStreamLocked(c *ServerClient) {
+func resetPlayerStreamLocked(c *ServerClient) {
 	if c.opusEncoder != nil {
 		c.opusEncoder.Close()
 	}
@@ -683,6 +748,10 @@ func resetClientStreamLocked(c *ServerClient) {
 	c.flacEncoder = nil
 	c.resampler = nil
 	c.bufferTracker = nil
+}
+
+func resetClientStreamLocked(c *ServerClient) {
+	resetPlayerStreamLocked(c)
 	c.artworkKey = ""
 	c.visualizerStarted = false
 	c.visualizerLastSent = 0

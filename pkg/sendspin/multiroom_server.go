@@ -774,6 +774,9 @@ func (m *serverMultiroomCoordinator) reconcile(snapshot MultiroomSnapshot, prepa
 		if runtime == nil {
 			runtime = newGroupRuntime(id, spec.Name, spec.Source, prepared, m.server.getClockMicros, m.server.controllerConfig(id, spec.Playlist))
 			runtime.slowClientMaxDrops = m.server.slowClientMaxDrops()
+			if spec.PlaybackState != "" {
+				runtime.group.SetPlaybackState(spec.PlaybackState)
+			}
 			if id == suppressCrossfadeGroupID {
 				runtime.suppressCrossfade = true
 			}
@@ -783,9 +786,12 @@ func (m *serverMultiroomCoordinator) reconcile(snapshot MultiroomSnapshot, prepa
 			members := runtime.group.Clients()
 			replacement := newGroupRuntime(id, spec.Name, spec.Source, prepared, m.server.getClockMicros, m.server.controllerConfig(id, spec.Playlist))
 			replacement.slowClientMaxDrops = m.server.slowClientMaxDrops()
+			if spec.PlaybackState != "" {
+				replacement.group.SetPlaybackState(spec.PlaybackState)
+			}
 			for _, client := range members {
 				runtime.group.removeClient(client)
-				transitionClientGroup(client, id, true)
+				transitionClientGroup(client, id, client.HasRole("player") && client.Codec() != "")
 				replacement.group.addClient(client)
 			}
 			_ = runtime.Close()
@@ -800,7 +806,7 @@ func (m *serverMultiroomCoordinator) reconcile(snapshot MultiroomSnapshot, prepa
 		runtime.name = spec.Name
 		runtime.mu.Unlock()
 		runtime.setDSP(spec.DSP)
-		runtime.group.SetPlaybackState(spec.PlaybackState)
+		runtime.setPlaybackState(spec.PlaybackState)
 		if controller, ok := runtime.group.GetRole("controller").(*ControllerGroupRole); ok {
 			controller.SetTransportState(spec.Volume, spec.Muted, spec.PositionMS, 0)
 			if spec.Playlist != nil {

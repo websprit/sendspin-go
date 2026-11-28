@@ -37,6 +37,7 @@ type PlayerRoleConfig struct {
 // handles per-client setup.
 type PlayerGroupRole struct {
 	config  PlayerRoleConfig
+	group   *Group
 	groupID string
 }
 
@@ -45,13 +46,25 @@ func NewPlayerRole(config PlayerRoleConfig) *PlayerGroupRole {
 	return &PlayerGroupRole{config: config}
 }
 
-func (r *PlayerGroupRole) attachToGroup(group *Group) { r.groupID = group.ID() }
+func (r *PlayerGroupRole) attachToGroup(group *Group) {
+	r.group = group
+	r.groupID = group.ID()
+}
 
 func (r *PlayerGroupRole) Role() string { return "player" }
 
 // OnClientJoin negotiates a codec, creates encoder/resampler if needed,
 // and sends stream/start to clients advertising the player role.
+// When the group is currently paused or stopped, stream/start is deferred until
+// playback resumes so clients do not spin up an idle DAC and trigger underruns.
 func (r *PlayerGroupRole) OnClientJoin(c *ServerClient) {
+	if r.group != nil && r.group.PlaybackState() != "playing" {
+		return
+	}
+	r.startClientStream(c, r.config.SampleRate, r.config.EnsureSharedOpus)
+}
+
+func (r *PlayerGroupRole) startClientStream(c *ServerClient, sampleRate int, ensureSharedOpus func(channels int) error) {
 	if !c.HasRole("player") || !c.Available() {
 		return
 	}
@@ -59,8 +72,11 @@ func (r *PlayerGroupRole) OnClientJoin(c *ServerClient) {
 	if r.groupID != "" && assignedGroup != r.groupID {
 		return
 	}
+	if sampleRate <= 0 {
+		sampleRate = r.config.SampleRate
+	}
 
-	format := negotiatePlayerFormat(c, r.config.SampleRate, r.config.Channels)
+	format := negotiatePlayerFormat(c, sampleRate, r.config.Channels)
 	codec := format.codec
 	streamChannels := format.channels
 
@@ -70,15 +86,15 @@ func (r *PlayerGroupRole) OnClientJoin(c *ServerClient) {
 
 	switch codec {
 	case "opus":
-		if r.config.EnsureSharedOpus != nil {
-			if err := r.config.EnsureSharedOpus(streamChannels); err != nil {
+		if ensureSharedOpus != nil {
+			if err := ensureSharedOpus(streamChannels); err != nil {
 				log.Printf("Failed to initialize shared Opus encoder for %s, falling back to PCM: %v", c.Name(), err)
 				codec = "pcm"
 			}
 		} else {
-			if r.config.SampleRate != 48000 {
-				resampler = audio.NewResampler(r.config.SampleRate, 48000, streamChannels)
-				log.Printf("Created resampler: %dHz -> 48kHz for Opus (client: %s)", r.config.SampleRate, c.Name())
+			if sampleRate != 48000 {
+				resampler = audio.NewResampler(sampleRate, 48000, streamChannels)
+				log.Printf("Created resampler: %dHz -> 48kHz for Opus (client: %s)", sampleRate, c.Name())
 			}
 
 			opusChunkSamples := (48000 * ChunkDurationMs) / 1000
@@ -98,9 +114,9 @@ func (r *PlayerGroupRole) OnClientJoin(c *ServerClient) {
 			}
 		}
 	case "flac":
-		chunkSamples := (r.config.SampleRate * ChunkDurationMs) / 1000
+		chunkSamples := (sampleRate * ChunkDurationMs) / 1000
 		if r.config.NewFLACEncoder != nil {
-			encoder, err := r.config.NewFLACEncoder(r.config.SampleRate, streamChannels, r.config.BitDepth, chunkSamples)
+			encoder, err := r.config.NewFLACEncoder(sampleRate, streamChannels, r.config.BitDepth, chunkSamples)
 			if err != nil {
 				log.Printf("Failed to create FLAC encoder for %s, falling back to PCM: %v", c.Name(), err)
 				codec = "pcm"
@@ -119,7 +135,7 @@ func (r *PlayerGroupRole) OnClientJoin(c *ServerClient) {
 		bufferCapacity = c.capabilities.BufferCapacity
 	}
 
-	streamSampleRate := r.config.SampleRate
+	streamSampleRate := sampleRate
 	streamBitDepth := r.config.BitDepth
 	if codec == "opus" {
 		streamSampleRate = 48000
@@ -143,7 +159,7 @@ func (r *PlayerGroupRole) OnClientJoin(c *ServerClient) {
 	}
 
 	c.mu.Lock()
-	if (r.groupID != "" && c.groupID != r.groupID) || c.groupGeneration != assignedGeneration {
+	if (r.groupID != "" && c.groupID != r.groupID) || c.groupGeneration != assignedGeneration || c.codec != "" {
 		c.mu.Unlock()
 		if opusEncoder != nil {
 			opusEncoder.Close()
