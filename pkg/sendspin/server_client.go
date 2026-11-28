@@ -5,8 +5,10 @@ package sendspin
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Sendspin/sendspin-go/pkg/audio"
@@ -34,6 +36,7 @@ type ServerClient struct {
 	volume            int
 	muted             bool
 	staticDelayMS     int
+	channelRole       string
 	supportedCommands []string
 	unavailable       bool
 
@@ -41,12 +44,16 @@ type ServerClient struct {
 	groupID         string
 	groupGeneration uint64
 
-	codec          string
-	streamChannels int
-	opusEncoder    *encode.OpusEncoder
-	flacEncoder    *encode.FLACEncoder
-	resampler      *audio.Resampler // non-nil only when source rate != 48kHz
-	bufferTracker  *BufferTracker
+	codec                string
+	streamChannels       int
+	opusEncoder          *encode.OpusEncoder
+	flacEncoder          *encode.FLACEncoder
+	resampler            *audio.Resampler // non-nil only when source rate != 48kHz
+	bufferTracker        *BufferTracker
+	consecutiveSendDrops atomic.Int32
+	evictOnce            sync.Once
+	evicted              atomic.Bool
+	onEvict              func(*ServerClient)
 
 	artworkChannels []protocol.ArtworkChannel
 	artworkKey      string
@@ -173,6 +180,59 @@ func (c *ServerClient) StaticDelayMS() int {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.staticDelayMS
+}
+
+// ChannelRole returns the assigned speaker channel role ("stereo", "left",
+// "right", "mono", or empty when default). Safe to call concurrently.
+func (c *ServerClient) ChannelRole() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.channelRole
+}
+
+// SetChannelRole updates the speaker's configured channel role.
+func (c *ServerClient) SetChannelRole(role string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.channelRole = role
+}
+
+func (c *ServerClient) recordSendDrop() int {
+	return int(c.consecutiveSendDrops.Add(1))
+}
+
+func (c *ServerClient) resetSendDrops() {
+	if c.consecutiveSendDrops.Load() != 0 {
+		c.consecutiveSendDrops.Store(0)
+	}
+}
+
+func (c *ServerClient) ConsecutiveSendDrops() int {
+	return int(c.consecutiveSendDrops.Load())
+}
+
+func (c *ServerClient) Evicted() bool {
+	return c.evicted.Load()
+}
+
+// evictSlowClient non-blockingly disconnects a stalled client whose outbound
+// send queue stayed full past the configured drop budget.
+func (c *ServerClient) evictSlowClient(reason string) {
+	c.evictOnce.Do(func() {
+		c.evicted.Store(true)
+		log.Printf("Evicting stalled client %s (ID: %s): %s", c.name, c.id, reason)
+		onEvict := c.onEvict
+		conn := c.conn
+		go func() {
+			c.Close()
+			if conn != nil {
+				_ = conn.Close()
+			}
+			if onEvict != nil {
+				onEvict(c)
+			}
+		}()
+	})
 }
 
 // BufferCapacityBytes returns the player buffer capacity advertised in
@@ -315,6 +375,9 @@ func (c *ServerClient) runWriter() {
 func (c *ServerClient) Close() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.done == nil {
+		return
+	}
 	select {
 	case <-c.done:
 		// Already closed

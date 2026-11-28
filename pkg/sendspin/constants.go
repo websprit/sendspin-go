@@ -28,4 +28,19 @@ const (
 
 	// MaxDynamicPlayAheadMs caps group lead for large client buffers.
 	MaxDynamicPlayAheadMs = 1000
+
+	// Adaptive Opus bitrate tiers (bits per second) for stereo shared fan-out.
+	// Mono streams use half of these targets.
+	OpusBitrateStereoPair      = 256000
+	OpusBitrateStereoMultiroom = 192000
+	OpusBitrateStereoFallback  = 128000
+
+	// OpusBitrateRecoveryTicks is the number of consecutive clean 20ms ticks
+	// required before stepping Opus bitrate back up after backpressure (10s).
+	OpusBitrateRecoveryTicks = 500
+
+	// DefaultSlowClientMaxConsecutiveDrops is the default number of consecutive
+	// outbound send-buffer-full audio frame drops (~3s at 50 ticks/s) before a
+	// stalled client connection is evicted to isolate healthy group peers.
+	DefaultSlowClientMaxConsecutiveDrops = 150
 )

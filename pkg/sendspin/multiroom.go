@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Sendspin/sendspin-go/pkg/protocol"
 )
 
 var (
@@ -25,16 +27,17 @@ var (
 type MultiroomCommandType string
 
 const (
-	MultiroomCommandCreateGroup     MultiroomCommandType = "group.create"
-	MultiroomCommandUpdateGroup     MultiroomCommandType = "group.update"
-	MultiroomCommandDeleteGroup     MultiroomCommandType = "group.delete"
-	MultiroomCommandReplaceMembers  MultiroomCommandType = "members.replace"
-	MultiroomCommandReplaceTopology MultiroomCommandType = "topology.replace"
-	MultiroomCommandControlPlayback MultiroomCommandType = "playback.control"
-	MultiroomCommandQueue           MultiroomCommandType = "queue.command"
-	MultiroomCommandSavePlaylist    MultiroomCommandType = "playlist.save"
-	MultiroomCommandDeletePlaylist  MultiroomCommandType = "playlist.delete"
-	multiroomCommandEnsureMembers   MultiroomCommandType = "internal.members.ensure"
+	MultiroomCommandCreateGroup           MultiroomCommandType = "group.create"
+	MultiroomCommandUpdateGroup           MultiroomCommandType = "group.update"
+	MultiroomCommandDeleteGroup           MultiroomCommandType = "group.delete"
+	MultiroomCommandReplaceMembers        MultiroomCommandType = "members.replace"
+	MultiroomCommandReplaceTopology       MultiroomCommandType = "topology.replace"
+	MultiroomCommandControlPlayback       MultiroomCommandType = "playback.control"
+	MultiroomCommandQueue                 MultiroomCommandType = "queue.command"
+	MultiroomCommandSavePlaylist          MultiroomCommandType = "playlist.save"
+	MultiroomCommandDeletePlaylist        MultiroomCommandType = "playlist.delete"
+	MultiroomCommandSetSpeakerChannelRole MultiroomCommandType = "speaker.channel_role"
+	multiroomCommandEnsureMembers         MultiroomCommandType = "internal.members.ensure"
 )
 
 type MultiroomEventType string
@@ -142,6 +145,7 @@ type MultiroomSpeakerSnapshot struct {
 	Muted               bool     `json:"muted"`
 	Codec               string   `json:"codec,omitempty"`
 	StaticDelayMS       int      `json:"static_delay_ms"`
+	ChannelRole         string   `json:"channel_role,omitempty"`
 	BufferCapacityBytes int      `json:"buffer_capacity_bytes,omitempty"`
 	SupportedCommands   []string `json:"supported_commands,omitempty"`
 }
@@ -191,6 +195,8 @@ type MultiroomCommand struct {
 	Queue              MultiroomQueueCommand `json:"queue,omitempty"`
 	PlaylistName       string                `json:"playlist_name,omitempty"`
 	Playlist           *PlaylistSpec         `json:"playlist,omitempty"`
+	SpeakerID          string                `json:"speaker_id,omitempty"`
+	ChannelRole        string                `json:"channel_role,omitempty"`
 }
 
 type MultiroomResult struct {
@@ -319,10 +325,15 @@ func (c *multiroomCoordinator) Apply(ctx context.Context, cmd MultiroomCommand) 
 	}
 
 	c.revision++
+	speakerID := ""
+	if cmd.Type == MultiroomCommandSetSpeakerChannelRole {
+		speakerID = strings.TrimSpace(cmd.SpeakerID)
+	}
 	event := MultiroomEvent{
 		Revision: c.revision,
 		Type:     eventType,
 		GroupID:  groupID,
+		Speaker:  speakerID,
 		Snapshot: c.snapshotLocked(),
 	}
 	c.appendHistoryLocked(event)
@@ -489,6 +500,23 @@ func (c *multiroomCoordinator) applyLocked(cmd MultiroomCommand) (MultiroomEvent
 		}
 		delete(c.namedPlaylists, name)
 		return MultiroomEventPlaylistDeleted, "", nil
+
+	case MultiroomCommandSetSpeakerChannelRole:
+		speakerID := strings.TrimSpace(cmd.SpeakerID)
+		if err := validateMultiroomID(speakerID, "speaker id"); err != nil {
+			return "", "", err
+		}
+		speaker, ok := c.speakers[speakerID]
+		if !ok {
+			return "", "", fmt.Errorf("%w: speaker %q", ErrMultiroomNotFound, speakerID)
+		}
+		role, valid := protocol.NormalizeChannelRole(cmd.ChannelRole)
+		if !valid {
+			return "", "", fmt.Errorf("%w: unsupported channel role %q", ErrMultiroomInvalidCommand, cmd.ChannelRole)
+		}
+		speaker.ChannelRole = role
+		c.speakers[speakerID] = speaker
+		return MultiroomEventSpeakerUpdated, speaker.GroupID, nil
 
 	case MultiroomCommandDeleteGroup:
 		id := strings.TrimSpace(cmd.GroupID)
@@ -739,6 +767,13 @@ func (c *multiroomCoordinator) restoreSnapshot(snapshot MultiroomSnapshot) error
 	for id, speaker := range snapshot.Speakers {
 		if _, exists := groups[speaker.GroupID]; !exists {
 			return fmt.Errorf("%w: speaker %q references group %q", ErrMultiroomInvalidCommand, id, speaker.GroupID)
+		}
+		if speaker.ChannelRole != "" {
+			normalized, ok := protocol.NormalizeChannelRole(speaker.ChannelRole)
+			if !ok {
+				return fmt.Errorf("%w: speaker %q has invalid channel_role %q", ErrMultiroomInvalidCommand, id, speaker.ChannelRole)
+			}
+			speaker.ChannelRole = normalized
 		}
 		speaker.ID = id
 		speaker.Online = false

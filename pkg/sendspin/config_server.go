@@ -17,17 +17,22 @@ const ServerEnvPrefix = "SENDSPIN_SERVER_"
 // that could reasonably be meaningful (bool) are pointers so absence in
 // the YAML can be distinguished from an explicit false.
 type ServerConfigFile struct {
-	Name            string `yaml:"name,omitempty"`
-	Port            *int   `yaml:"port,omitempty"`
-	LogFile         string `yaml:"log_file,omitempty"`
-	Debug           *bool  `yaml:"debug,omitempty"`
-	NoMDNS          *bool  `yaml:"no_mdns,omitempty"`
-	NoTUI           *bool  `yaml:"no_tui,omitempty"`
-	Audio           string `yaml:"audio,omitempty"`
-	DiscoverClients *bool  `yaml:"discover_clients,omitempty"`
-	Daemon          *bool  `yaml:"daemon,omitempty"`
-	ControlToken    string `yaml:"control_token,omitempty"`
-	MultiroomState  string `yaml:"multiroom_state,omitempty"`
+	BindIP                string `yaml:"bind_ip,omitempty"`
+	Name                  string `yaml:"name,omitempty"`
+	Port                  *int   `yaml:"port,omitempty"`
+	UDPSync               *bool  `yaml:"udp_sync,omitempty"`
+	UDPSyncPort           *int   `yaml:"udp_sync_port,omitempty"`
+	UDPHeartbeatTimeoutMS *int   `yaml:"udp_heartbeat_timeout_ms,omitempty"`
+	SlowClientMaxDrops    *int   `yaml:"slow_client_max_drops,omitempty"`
+	LogFile               string `yaml:"log_file,omitempty"`
+	Debug                 *bool  `yaml:"debug,omitempty"`
+	NoMDNS                *bool  `yaml:"no_mdns,omitempty"`
+	NoTUI                 *bool  `yaml:"no_tui,omitempty"`
+	Audio                 string `yaml:"audio,omitempty"`
+	DiscoverClients       *bool  `yaml:"discover_clients,omitempty"`
+	Daemon                *bool  `yaml:"daemon,omitempty"`
+	ControlToken          string `yaml:"control_token,omitempty"`
+	MultiroomState        string `yaml:"multiroom_state,omitempty"`
 	// AllowInsecureControl must be true for the CLI to run without a
 	// control_token. Library callers may still construct internal handlers
 	// without a token for tests or embedded deployments.
@@ -93,11 +98,26 @@ func (c *ServerConfigFile) AsStringMap() map[string]string {
 	if c == nil {
 		return m
 	}
+	if c.BindIP != "" {
+		m["bind_ip"] = c.BindIP
+	}
 	if c.Name != "" {
 		m["name"] = c.Name
 	}
 	if c.Port != nil {
 		m["port"] = strconv.Itoa(*c.Port)
+	}
+	if c.UDPSync != nil {
+		m["udp_sync"] = strconv.FormatBool(*c.UDPSync)
+	}
+	if c.UDPSyncPort != nil {
+		m["udp_sync_port"] = strconv.Itoa(*c.UDPSyncPort)
+	}
+	if c.UDPHeartbeatTimeoutMS != nil {
+		m["udp_heartbeat_timeout_ms"] = strconv.Itoa(*c.UDPHeartbeatTimeoutMS)
+	}
+	if c.SlowClientMaxDrops != nil {
+		m["slow_client_max_drops"] = strconv.Itoa(*c.SlowClientMaxDrops)
 	}
 	if c.LogFile != "" {
 		m["log_file"] = c.LogFile

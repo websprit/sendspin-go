@@ -2,7 +2,35 @@
 // ABOUTME: Defines structs for all message types per the Sendspin spec
 package protocol
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"strings"
+)
+
+// Channel role values routed on the player side so stereo pairs and multi-room
+// speakers share a single encoded stereo stream without per-speaker re-encoding.
+const (
+	ChannelRoleStereo = "stereo"
+	ChannelRoleLeft   = "left"
+	ChannelRoleRight  = "right"
+	ChannelRoleMono   = "mono"
+)
+
+// NormalizeChannelRole validates and lowercases a speaker channel role.
+func NormalizeChannelRole(role string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case ChannelRoleStereo:
+		return ChannelRoleStereo, true
+	case ChannelRoleLeft:
+		return ChannelRoleLeft, true
+	case ChannelRoleRight:
+		return ChannelRoleRight, true
+	case ChannelRoleMono:
+		return ChannelRoleMono, true
+	default:
+		return "", false
+	}
+}
 
 // Message is the top-level wrapper for all protocol messages
 type Message struct {
@@ -91,7 +119,8 @@ type ServerHello struct {
 	Name             string   `json:"name"`
 	Version          int      `json:"version"`
 	ActiveRoles      []string `json:"active_roles"`
-	ConnectionReason string   `json:"connection_reason"` // "discovery" or "playback"
+	ConnectionReason string   `json:"connection_reason"`       // "discovery" or "playback"
+	UDPSyncPort      int      `json:"udp_sync_port,omitempty"` // Optional dedicated UDP 4-timestamp sync port
 }
 
 // ClientStateMessage is sent as client/state with role-specific objects
@@ -115,10 +144,11 @@ type ServerCommandMessage struct {
 }
 
 type PlayerCommand struct {
-	Command       string `json:"command"` // "volume", "mute", or "set_static_delay"
+	Command       string `json:"command"` // "volume", "mute", "set_static_delay", or "set_channel_role"
 	Volume        int    `json:"volume,omitempty"`
 	Mute          bool   `json:"mute,omitempty"`
 	StaticDelayMS int    `json:"static_delay_ms,omitempty"`
+	ChannelRole   string `json:"channel_role,omitempty"`
 }
 
 func (c PlayerCommand) MarshalJSON() ([]byte, error) {
@@ -130,6 +160,8 @@ func (c PlayerCommand) MarshalJSON() ([]byte, error) {
 		fields["mute"] = c.Mute
 	case "set_static_delay":
 		fields["static_delay_ms"] = c.StaticDelayMS
+	case "set_channel_role":
+		fields["channel_role"] = c.ChannelRole
 	}
 	return json.Marshal(fields)
 }
@@ -149,6 +181,7 @@ type StreamStartPlayer struct {
 	Channels    int    `json:"channels"`
 	BitDepth    int    `json:"bit_depth"`
 	CodecHeader string `json:"codec_header,omitempty"` // Base64-encoded
+	ChannelRole string `json:"channel_role,omitempty"` // "stereo", "left", "right", or "mono"
 }
 
 // StreamStartArtwork describes the artwork channels a server is about to send.

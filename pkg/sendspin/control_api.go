@@ -101,10 +101,15 @@ type controlGroupSpeakerCommandSender interface {
 }
 
 type controlSpeakerControlRequest struct {
-	Command       string `json:"command"`
-	Volume        *int   `json:"volume,omitempty"`
-	Mute          *bool  `json:"mute,omitempty"`
-	StaticDelayMS *int   `json:"static_delay_ms,omitempty"`
+	Command       string  `json:"command"`
+	Volume        *int    `json:"volume,omitempty"`
+	Mute          *bool   `json:"mute,omitempty"`
+	StaticDelayMS *int    `json:"static_delay_ms,omitempty"`
+	ChannelRole   *string `json:"channel_role,omitempty"`
+}
+
+type controlSpeakerChannelRoleRequest struct {
+	ChannelRole string `json:"channel_role"`
 }
 
 type SpeakerControlTarget struct {
@@ -539,19 +544,57 @@ func (api *controlAPIServer) handlePlaylistPath(w http.ResponseWriter, r *http.R
 
 func (api *controlAPIServer) handleSpeakerPath(w http.ResponseWriter, r *http.Request, suffix string) {
 	parts := strings.Split(strings.Trim(suffix, "/"), "/")
-	if len(parts) != 2 || parts[0] == "" || (parts[1] != "control" && parts[1] != "switch-group") {
+	if len(parts) != 2 || parts[0] == "" {
 		api.writeError(w, r, http.StatusNotFound, "not_found", "speaker route not found", nil)
 		return
 	}
-	if r.Method != http.MethodPost {
-		api.writeError(w, r, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed for speaker", nil)
-		return
-	}
-	if parts[1] == "switch-group" {
+	switch parts[1] {
+	case "channel-role":
+		if r.Method != http.MethodPut {
+			api.writeError(w, r, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed for speaker channel role", nil)
+			return
+		}
+		api.handleSetSpeakerChannelRole(w, r, parts[0])
+	case "switch-group":
+		if r.Method != http.MethodPost {
+			api.writeError(w, r, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed for speaker", nil)
+			return
+		}
 		api.handleSwitchSpeakerGroup(w, r, parts[0])
+	case "control":
+		if r.Method != http.MethodPost {
+			api.writeError(w, r, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed for speaker", nil)
+			return
+		}
+		api.handleSpeakerControl(w, r, parts[0])
+	default:
+		api.writeError(w, r, http.StatusNotFound, "not_found", "speaker route not found", nil)
+	}
+}
+
+func (api *controlAPIServer) handleSetSpeakerChannelRole(w http.ResponseWriter, r *http.Request, speakerID string) {
+	var req controlSpeakerChannelRoleRequest
+	if err := decodeControlJSON(r, &req); err != nil {
+		api.writeError(w, r, http.StatusBadRequest, "bad_json", err.Error(), err)
 		return
 	}
-	api.handleSpeakerControl(w, r, parts[0])
+	role, ok := protocol.NormalizeChannelRole(req.ChannelRole)
+	if !ok {
+		api.writeError(w, r, http.StatusBadRequest, "invalid_command", fmt.Sprintf("unsupported channel_role %q (expected stereo, left, right, or mono)", req.ChannelRole), nil)
+		return
+	}
+	result, err := api.apply(r, MultiroomCommand{
+		Type:             MultiroomCommandSetSpeakerChannelRole,
+		ExpectedRevision: expectedRevisionFromRequest(r),
+		IdempotencyKey:   strings.TrimSpace(r.Header.Get("Idempotency-Key")),
+		SpeakerID:        speakerID,
+		ChannelRole:      role,
+	})
+	if err != nil {
+		api.writeApplyError(w, r, err)
+		return
+	}
+	writeControlJSON(w, http.StatusOK, result.Revision, result)
 }
 
 func (api *controlAPIServer) handleSwitchSpeakerGroup(w http.ResponseWriter, r *http.Request, speakerID string) {
@@ -684,7 +727,7 @@ func (req controlSpeakerControlRequest) playerCommand() (protocol.PlayerCommand,
 		if *req.Volume < 0 || *req.Volume > 100 {
 			return protocol.PlayerCommand{}, fmt.Errorf("volume must be between 0 and 100")
 		}
-		if req.Mute != nil || req.StaticDelayMS != nil {
+		if req.Mute != nil || req.StaticDelayMS != nil || req.ChannelRole != nil {
 			return protocol.PlayerCommand{}, fmt.Errorf("volume command accepts only volume")
 		}
 		return protocol.PlayerCommand{Command: req.Command, Volume: *req.Volume}, nil
@@ -692,7 +735,7 @@ func (req controlSpeakerControlRequest) playerCommand() (protocol.PlayerCommand,
 		if req.Mute == nil {
 			return protocol.PlayerCommand{}, fmt.Errorf("mute is required for mute command")
 		}
-		if req.Volume != nil || req.StaticDelayMS != nil {
+		if req.Volume != nil || req.StaticDelayMS != nil || req.ChannelRole != nil {
 			return protocol.PlayerCommand{}, fmt.Errorf("mute command accepts only mute")
 		}
 		return protocol.PlayerCommand{Command: req.Command, Mute: *req.Mute}, nil
@@ -703,10 +746,22 @@ func (req controlSpeakerControlRequest) playerCommand() (protocol.PlayerCommand,
 		if *req.StaticDelayMS < 0 || *req.StaticDelayMS > 5000 {
 			return protocol.PlayerCommand{}, fmt.Errorf("static_delay_ms must be between 0 and 5000")
 		}
-		if req.Volume != nil || req.Mute != nil {
+		if req.Volume != nil || req.Mute != nil || req.ChannelRole != nil {
 			return protocol.PlayerCommand{}, fmt.Errorf("set_static_delay command accepts only static_delay_ms")
 		}
 		return protocol.PlayerCommand{Command: req.Command, StaticDelayMS: *req.StaticDelayMS}, nil
+	case "set_channel_role":
+		if req.ChannelRole == nil {
+			return protocol.PlayerCommand{}, fmt.Errorf("channel_role is required for set_channel_role command")
+		}
+		role, ok := protocol.NormalizeChannelRole(*req.ChannelRole)
+		if !ok {
+			return protocol.PlayerCommand{}, fmt.Errorf("channel_role must be one of stereo, left, right, mono")
+		}
+		if req.Volume != nil || req.Mute != nil || req.StaticDelayMS != nil {
+			return protocol.PlayerCommand{}, fmt.Errorf("set_channel_role command accepts only channel_role")
+		}
+		return protocol.PlayerCommand{Command: req.Command, ChannelRole: role}, nil
 	default:
 		return protocol.PlayerCommand{}, fmt.Errorf("unsupported speaker command %q", req.Command)
 	}

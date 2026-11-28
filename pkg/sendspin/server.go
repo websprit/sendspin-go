@@ -21,8 +21,24 @@ import (
 )
 
 type ServerConfig struct {
+	// BindIP optionally restricts TCP/UDP listeners to a specific local IP
+	// (e.g., a Mac USB-Ethernet interface when multi-homed). Empty binds all.
+	BindIP string
+
 	// Port to listen on (default: 8927)
 	Port int
+
+	// EnableUDPSync enables the dedicated 40-byte UDP 4-timestamp clock sync
+	// and fast heartbeat listener (DSCP EF marked).
+	EnableUDPSync bool
+
+	// UDPSyncPort is the UDP port for dedicated clock sync when EnableUDPSync
+	// is true. 0 lets the OS pick an ephemeral port advertised in server/hello.
+	UDPSyncPort int
+
+	// UDPHeartbeatTimeout controls how long a UDP-heartbeat-active speaker may
+	// go silent before fast eviction. 0 defaults to DefaultUDPHeartbeatTimeout (3s).
+	UDPHeartbeatTimeout time.Duration
 
 	Name string
 
@@ -64,6 +80,11 @@ type ServerConfig struct {
 	// Roles registered via Group.RegisterRole are also activated
 	// regardless of this list.
 	SupportedRoles []string
+
+	// SlowClientMaxConsecutiveDrops controls how many consecutive send-buffer-full
+	// audio ticks trigger eviction of a stalled client. 0 uses
+	// DefaultSlowClientMaxConsecutiveDrops (150 = 3s); negative disables eviction.
+	SlowClientMaxConsecutiveDrops int
 }
 
 type Server struct {
@@ -85,7 +106,9 @@ type Server struct {
 	topologyMu     sync.RWMutex
 	multiroom      *serverMultiroomCoordinator
 
-	clockStart time.Time // monotonic microseconds origin
+	clockOriginUs int64 // CLOCK_MONOTONIC_RAW / CLOCK_UPTIME_RAW microseconds origin
+	udpSync       *udpSyncServer
+	udpSyncPort   atomic.Int32
 
 	mdnsManager *discovery.Manager
 
@@ -146,10 +169,10 @@ func NewServer(config ServerConfig) (*Server, error) {
 		upgrader: websocket.Upgrader{
 			CheckOrigin: sameOriginOrNativeClient,
 		},
-		clients:    make(map[string]*ServerClient),
-		runtimes:   make(map[string]*groupRuntime),
-		clockStart: time.Now(),
-		stopChan:   make(chan struct{}),
+		clients:       make(map[string]*ServerClient),
+		runtimes:      make(map[string]*groupRuntime),
+		clockOriginUs: monotonicRawNowUs(),
+		stopChan:      make(chan struct{}),
 	}
 
 	state := NewMultiroomCoordinator(MultiroomConfig{
@@ -201,6 +224,7 @@ func NewServer(config ServerConfig) (*Server, error) {
 			}
 		}
 		runtime := newGroupRuntime(id, groupSpec.Name, groupSpec.Source, source, s.getClockMicros, s.controllerConfig(id, groupSpec.Playlist))
+		runtime.slowClientMaxDrops = s.slowClientMaxDrops()
 		runtime.setDSP(groupSpec.DSP)
 		runtime.group.SetPlaybackState(groupSpec.PlaybackState)
 		s.runtimes[id] = runtime
@@ -275,16 +299,37 @@ func (s *Server) Start() error {
 	registerControlAPIWithSecurityStore(s.mux, s.multiroom, s.config.ControlToken, s.config.TrustedDeviceStore, NewLibraryWithIndex(s.config.LibraryRoots, s.config.LibraryIndex))
 	s.mux.Handle("/", NewServerUIHandler())
 
+	if s.config.EnableUDPSync {
+		udpSrv, err := startUDPSyncServer(udpSyncServerConfig{
+			BindIP:           s.config.BindIP,
+			Port:             s.config.UDPSyncPort,
+			ClockMicros:      s.getClockMicros,
+			HeartbeatTimeout: s.config.UDPHeartbeatTimeout,
+			OnTimeout:        s.evictClientByDeviceHash,
+			Debug:            s.config.Debug,
+		})
+		if err != nil {
+			return fmt.Errorf("start UDP sync server: %w", err)
+		}
+		s.udpSync = udpSrv
+		s.udpSyncPort.Store(int32(udpSrv.Port()))
+		log.Printf("UDP time sync listening on %s (DSCP EF 0x%02X)", udpSrv.Addr(), UDPSyncDSCPEF)
+	}
+
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
 		s.streamAudio()
 	}()
 
-	addr := fmt.Sprintf(":%d", s.config.Port)
+	addr := fmt.Sprintf("%s:%d", s.config.BindIP, s.config.Port)
 
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
+		if s.udpSync != nil {
+			s.udpSync.Stop()
+			s.udpSyncPort.Store(0)
+		}
 		return fmt.Errorf("listen on %s: %w", addr, err)
 	}
 	tcpAddr, _ := listener.Addr().(*net.TCPAddr)
@@ -324,6 +369,11 @@ func (s *Server) Start() error {
 		s.mdnsManager.Stop()
 	}
 
+	if s.udpSync != nil {
+		s.udpSync.Stop()
+		s.udpSyncPort.Store(0)
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -352,9 +402,40 @@ func (s *Server) Stop() {
 	})
 }
 
-// getClockMicros returns server uptime in microseconds (monotonic, not wall clock).
+// getClockMicros returns server uptime in microseconds backed by a raw
+// monotonic clock (CLOCK_MONOTONIC_RAW on Linux, CLOCK_UPTIME_RAW on macOS)
+// that is immune to NTP/adjtime frequency slewing.
 func (s *Server) getClockMicros() int64 {
-	return time.Since(s.clockStart).Microseconds()
+	return monotonicRawNowUs() - s.clockOriginUs
+}
+
+func (s *Server) slowClientMaxDrops() int {
+	if s.config.SlowClientMaxConsecutiveDrops < 0 {
+		return 0
+	}
+	if s.config.SlowClientMaxConsecutiveDrops == 0 {
+		return DefaultSlowClientMaxConsecutiveDrops
+	}
+	return s.config.SlowClientMaxConsecutiveDrops
+}
+
+// UDPSyncPort returns the active UDP 4-timestamp sync port, or 0 if disabled.
+func (s *Server) UDPSyncPort() int {
+	return int(s.udpSyncPort.Load())
+}
+
+func (s *Server) evictClientByDeviceHash(deviceHash uint32) {
+	s.clientsMu.RLock()
+	var targets []*ServerClient
+	for _, c := range s.clients {
+		if FNV1a32(c.ID()) == deviceHash {
+			targets = append(targets, c)
+		}
+	}
+	s.clientsMu.RUnlock()
+	for _, c := range targets {
+		c.evictSlowClient("UDP heartbeat timeout")
+	}
 }
 
 // Group returns the default playback group for backward compatibility.
@@ -501,6 +582,7 @@ func (s *Server) handleConnection(conn *websocket.Conn) (retry bool) {
 		Version:          ProtocolVersion,
 		ActiveRoles:      activeRoles,
 		ConnectionReason: "playback",
+		UDPSyncPort:      s.UDPSyncPort(),
 	}
 
 	if err := c.Send("server/hello", serverHello); err != nil {
@@ -598,10 +680,13 @@ func (s *Server) removeClient(c *ServerClient) {
 	s.clientsMu.Lock()
 	delete(s.clients, c.id)
 	s.clientsMu.Unlock()
+	if s.udpSync != nil {
+		s.udpSync.ForgetDevice(FNV1a32(c.id))
+	}
 	s.multiroom.disconnectClient(c)
 	resetClientStream(c)
 
-	close(c.done)
+	c.Close()
 }
 
 func (s *Server) runtimeForClient(c *ServerClient) *groupRuntime {

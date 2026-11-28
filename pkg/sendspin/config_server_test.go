@@ -11,8 +11,13 @@ import (
 func TestLoadServerConfig_ExplicitPathWithAllKeys(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "server.yaml")
 	body := `# Test server
+bind_ip: "192.168.166.9"
 name: "Living Room Server"
 port: 9000
+udp_sync: true
+udp_sync_port: 8929
+udp_heartbeat_timeout_ms: 2500
+slow_client_max_drops: 120
 log_file: "custom-server.log"
 debug: true
 no_mdns: true
@@ -40,11 +45,26 @@ allow_insecure_control: true
 	if cfg == nil {
 		t.Fatal("cfg is nil")
 	}
+	if cfg.BindIP != "192.168.166.9" {
+		t.Errorf("bind_ip = %q, want 192.168.166.9", cfg.BindIP)
+	}
 	if cfg.Name != "Living Room Server" {
 		t.Errorf("name = %q", cfg.Name)
 	}
 	if cfg.Port == nil || *cfg.Port != 9000 {
 		t.Errorf("port = %v, want 9000", cfg.Port)
+	}
+	if cfg.UDPSync == nil || !*cfg.UDPSync {
+		t.Errorf("udp_sync = %v, want true", cfg.UDPSync)
+	}
+	if cfg.UDPSyncPort == nil || *cfg.UDPSyncPort != 8929 {
+		t.Errorf("udp_sync_port = %v, want 8929", cfg.UDPSyncPort)
+	}
+	if cfg.UDPHeartbeatTimeoutMS == nil || *cfg.UDPHeartbeatTimeoutMS != 2500 {
+		t.Errorf("udp_heartbeat_timeout_ms = %v, want 2500", cfg.UDPHeartbeatTimeoutMS)
+	}
+	if cfg.SlowClientMaxDrops == nil || *cfg.SlowClientMaxDrops != 120 {
+		t.Errorf("slow_client_max_drops = %v, want 120", cfg.SlowClientMaxDrops)
 	}
 	if cfg.LogFile != "custom-server.log" {
 		t.Errorf("log_file = %q", cfg.LogFile)

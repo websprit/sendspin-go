@@ -341,6 +341,15 @@ func (m *serverMultiroomCoordinator) reflectSpeakerCommandsLocked(ctx context.Co
 			speaker.Muted = command.Mute
 		case "set_static_delay":
 			speaker.StaticDelayMS = command.StaticDelayMS
+		case "set_channel_role":
+			if role, ok := protocol.NormalizeChannelRole(command.ChannelRole); ok {
+				speaker.ChannelRole = role
+				m.server.clientsMu.RLock()
+				if client := m.server.clients[speakerID]; client != nil {
+					client.SetChannelRole(role)
+				}
+				m.server.clientsMu.RUnlock()
+			}
 		default:
 			continue
 		}
@@ -388,6 +397,12 @@ func (m *serverMultiroomCoordinator) compensateSpeakerCommands(ctx context.Conte
 			compensation.Mute = speaker.Muted
 		case "set_static_delay":
 			compensation.StaticDelayMS = speaker.StaticDelayMS
+		case "set_channel_role":
+			role := speaker.ChannelRole
+			if role == "" {
+				role = protocol.ChannelRoleStereo
+			}
+			compensation.ChannelRole = role
 		default:
 			continue
 		}
@@ -577,6 +592,25 @@ func (m *serverMultiroomCoordinator) applyLocked(ctx context.Context, cmd Multir
 		m.compensateGroupSpeakerControls(context.WithoutCancel(ctx), cmd, before, dispatched)
 		return MultiroomResult{}, err
 	}
+	if cmd.Type == MultiroomCommandSetSpeakerChannelRole {
+		speakerID := strings.TrimSpace(cmd.SpeakerID)
+		if role, ok := protocol.NormalizeChannelRole(cmd.ChannelRole); ok {
+			m.server.clientsMu.RLock()
+			client := m.server.clients[speakerID]
+			m.server.clientsMu.RUnlock()
+			if client != nil {
+				client.SetChannelRole(role)
+				if client.HasRole("player") {
+					_ = client.Send("server/command", protocol.ServerCommandMessage{
+						Player: &protocol.PlayerCommand{
+							Command:     "set_channel_role",
+							ChannelRole: role,
+						},
+					})
+				}
+			}
+		}
+	}
 	m.syncPreloads(context.WithoutCancel(ctx), candidate.Snapshot)
 	return result, nil
 }
@@ -739,6 +773,7 @@ func (m *serverMultiroomCoordinator) reconcile(snapshot MultiroomSnapshot, prepa
 		runtime := m.server.runtimes[id]
 		if runtime == nil {
 			runtime = newGroupRuntime(id, spec.Name, spec.Source, prepared, m.server.getClockMicros, m.server.controllerConfig(id, spec.Playlist))
+			runtime.slowClientMaxDrops = m.server.slowClientMaxDrops()
 			if id == suppressCrossfadeGroupID {
 				runtime.suppressCrossfade = true
 			}
@@ -747,6 +782,7 @@ func (m *serverMultiroomCoordinator) reconcile(snapshot MultiroomSnapshot, prepa
 		} else if id == preparedGroupID && prepared != nil {
 			members := runtime.group.Clients()
 			replacement := newGroupRuntime(id, spec.Name, spec.Source, prepared, m.server.getClockMicros, m.server.controllerConfig(id, spec.Playlist))
+			replacement.slowClientMaxDrops = m.server.slowClientMaxDrops()
 			for _, client := range members {
 				runtime.group.removeClient(client)
 				transitionClientGroup(client, id, true)
@@ -839,6 +875,11 @@ func (m *serverMultiroomCoordinator) connectClient(client *ServerClient) *groupR
 	speaker.Muted = client.Muted()
 	speaker.Codec = client.Codec()
 	speaker.StaticDelayMS = client.StaticDelayMS()
+	if speaker.ChannelRole != "" {
+		client.SetChannelRole(speaker.ChannelRole)
+	} else if role := client.ChannelRole(); role != "" {
+		speaker.ChannelRole = role
+	}
 	speaker.BufferCapacityBytes = client.BufferCapacityBytes()
 	speaker.SupportedCommands = client.SupportedCommands()
 	m.state.speakers[client.ID()] = speaker

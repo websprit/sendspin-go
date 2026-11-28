@@ -24,6 +24,11 @@ type PlayerRoleConfig struct {
 	// NewFLACEncoder creates a FLAC encoder when needed. When nil, FLAC
 	// clients fall back to PCM.
 	NewFLACEncoder func(sampleRate, channels, bitDepth, blockSize int) (*encode.FLACEncoder, error)
+
+	// EnsureSharedOpus validates/initializes a group-shared Opus encoding lane
+	// for the given target channels. When non-nil, Opus clients share the
+	// group's single encoder instead of allocating a per-client encoder.
+	EnsureSharedOpus func(channels int) error
 }
 
 // PlayerGroupRole handles the "player" role family. On client join it
@@ -65,25 +70,32 @@ func (r *PlayerGroupRole) OnClientJoin(c *ServerClient) {
 
 	switch codec {
 	case "opus":
-		if r.config.SampleRate != 48000 {
-			resampler = audio.NewResampler(r.config.SampleRate, 48000, streamChannels)
-			log.Printf("Created resampler: %dHz -> 48kHz for Opus (client: %s)", r.config.SampleRate, c.Name())
-		}
-
-		opusChunkSamples := (48000 * ChunkDurationMs) / 1000
-		if r.config.NewEncoder != nil {
-			encoder, err := r.config.NewEncoder(48000, streamChannels, opusChunkSamples)
-			if err != nil {
-				log.Printf("Failed to create Opus encoder for %s, falling back to PCM: %v", c.Name(), err)
+		if r.config.EnsureSharedOpus != nil {
+			if err := r.config.EnsureSharedOpus(streamChannels); err != nil {
+				log.Printf("Failed to initialize shared Opus encoder for %s, falling back to PCM: %v", c.Name(), err)
 				codec = "pcm"
-				resampler = nil
-			} else {
-				opusEncoder = encoder
 			}
 		} else {
-			log.Printf("No Opus encoder factory for %s, falling back to PCM", c.Name())
-			codec = "pcm"
-			resampler = nil
+			if r.config.SampleRate != 48000 {
+				resampler = audio.NewResampler(r.config.SampleRate, 48000, streamChannels)
+				log.Printf("Created resampler: %dHz -> 48kHz for Opus (client: %s)", r.config.SampleRate, c.Name())
+			}
+
+			opusChunkSamples := (48000 * ChunkDurationMs) / 1000
+			if r.config.NewEncoder != nil {
+				encoder, err := r.config.NewEncoder(48000, streamChannels, opusChunkSamples)
+				if err != nil {
+					log.Printf("Failed to create Opus encoder for %s, falling back to PCM: %v", c.Name(), err)
+					codec = "pcm"
+					resampler = nil
+				} else {
+					opusEncoder = encoder
+				}
+			} else {
+				log.Printf("No Opus encoder factory for %s, falling back to PCM", c.Name())
+				codec = "pcm"
+				resampler = nil
+			}
 		}
 	case "flac":
 		chunkSamples := (r.config.SampleRate * ChunkDurationMs) / 1000
@@ -126,6 +138,7 @@ func (r *PlayerGroupRole) OnClientJoin(c *ServerClient) {
 			Channels:    streamChannels,
 			BitDepth:    streamBitDepth,
 			CodecHeader: codecHeaderB64,
+			ChannelRole: c.ChannelRole(),
 		},
 	}
 

@@ -3,6 +3,7 @@
 package sendspin
 
 import (
+	"fmt"
 	"io"
 	"log"
 	"math"
@@ -30,16 +31,20 @@ type groupRuntime struct {
 	dsp                      DSPSpec
 	dspProcessor             *dspProcessor
 	suppressCrossfade        bool
+	sharedOpus               *sharedOpusPool
+	slowClientMaxDrops       int
 }
 
 func newGroupRuntime(id, name string, sourceSpec SourceSpec, source AudioSource, clockMicros func() int64, controllerConfig *ControllerConfig) *groupRuntime {
 	r := &groupRuntime{
-		name:        name,
-		sourceSpec:  sourceSpec,
-		source:      source,
-		group:       NewGroup(id),
-		clockMicros: clockMicros,
-		dsp:         DSPSpec{},
+		name:               name,
+		sourceSpec:         sourceSpec,
+		source:             source,
+		group:              NewGroup(id),
+		clockMicros:        clockMicros,
+		dsp:                DSPSpec{},
+		sharedOpus:         newSharedOpusPool(nil),
+		slowClientMaxDrops: DefaultSlowClientMaxConsecutiveDrops,
 	}
 	r.dspProcessor = newDSPProcessor(r.dsp, source.SampleRate(), source.Channels())
 	r.group.RegisterRole(NewMetadataRole(MetadataConfig{
@@ -55,6 +60,14 @@ func newGroupRuntime(id, name string, sourceSpec SourceSpec, source AudioSource,
 		},
 		NewFLACEncoder: func(sampleRate, channels, bitDepth, blockSize int) (*encode.FLACEncoder, error) {
 			return encode.NewFLACEncoder(sampleRate, channels, bitDepth, blockSize)
+		},
+		EnsureSharedOpus: func(channels int) error {
+			r.mu.Lock()
+			sampleRate := r.source.SampleRate()
+			pool := r.sharedOpus
+			r.mu.Unlock()
+			_, err := pool.ensureLane(sampleRate, channels)
+			return err
 		},
 	}))
 	if controllerConfig != nil {
@@ -142,12 +155,49 @@ func (r *groupRuntime) streamAt(currentTime int64, debug bool) bool {
 		samples = r.applyDSPLocked(samples)
 	}
 
+	sharedOpusCounts := make(map[int]int)
+	for _, c := range clients {
+		if !c.HasRole("player") || !c.Available() {
+			continue
+		}
+		c.mu.RLock()
+		if c.groupID == r.group.ID() && c.codec == "opus" && c.opusEncoder == nil {
+			ch := c.streamChannels
+			if ch <= 0 {
+				ch = r.source.Channels()
+			}
+			sharedOpusCounts[ch]++
+		}
+		c.mu.RUnlock()
+	}
+
+	var sharedOpusChunks map[int][]byte
+	var backpressureByCh map[int]bool
+	if len(sharedOpusCounts) > 0 && r.sharedOpus != nil {
+		sharedOpusChunks = make(map[int][]byte, len(sharedOpusCounts))
+		backpressureByCh = make(map[int]bool, len(sharedOpusCounts))
+		for ch, count := range sharedOpusCounts {
+			chunk, err := r.sharedOpus.encodeChunk(r.source.SampleRate(), r.source.Channels(), ch, count, samples, playbackTime)
+			if err != nil {
+				log.Printf("Shared opus encode error for group %s (%dch): %v", r.group.ID(), ch, err)
+				continue
+			}
+			sharedOpusChunks[ch] = chunk
+		}
+	}
+
 	for _, c := range clients {
 		if c.HasRole("player") && !c.Available() {
 			continue
 		}
 		r.sendArtworkColorAndVisualizer(c, currentTime, playbackTime, samples)
-		r.sendSamples(c, currentTime, playbackTime, samples, debug)
+		r.sendSamples(c, currentTime, playbackTime, samples, sharedOpusChunks, backpressureByCh, debug)
+	}
+
+	if r.sharedOpus != nil {
+		for ch := range sharedOpusCounts {
+			r.sharedOpus.observeBackpressure(ch, backpressureByCh[ch])
+		}
 	}
 	return false
 }
@@ -303,7 +353,7 @@ func worstCaseCodecByteRate(codec string, sampleRate, channels int) int {
 	}
 }
 
-func (r *groupRuntime) sendSamples(c *ServerClient, currentTime, playbackTime int64, samples []int32, debug bool) {
+func (r *groupRuntime) sendSamples(c *ServerClient, currentTime, playbackTime int64, samples []int32, sharedOpusChunks map[int][]byte, backpressureByCh map[int]bool, debug bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if c.groupID != r.group.ID() {
@@ -311,42 +361,52 @@ func (r *groupRuntime) sendSamples(c *ServerClient, currentTime, playbackTime in
 	}
 	codec := c.codec
 	streamChannels := c.streamChannels
+	if streamChannels <= 0 {
+		streamChannels = r.source.Channels()
+	}
 	opusEncoder := c.opusEncoder
 	flacEncoder := c.flacEncoder
 	resampler := c.resampler
 	tracker := c.bufferTracker
 
-	var audioData []byte
-	var err error
-	toEncode := convertChannels(samples, r.source.Channels(), streamChannels)
-	switch codec {
-	case "opus":
-		if opusEncoder == nil {
+	var chunk []byte
+	usingSharedOpus := false
+	if codec == "opus" && opusEncoder == nil {
+		chunk = sharedOpusChunks[streamChannels]
+		if len(chunk) == 0 {
 			return
 		}
-		if resampler != nil {
-			resampled := make([]int32, resampler.OutputSamplesNeeded(len(toEncode)))
-			written := resampler.Resample(toEncode, resampled)
-			toEncode = resampled[:written]
-		}
-		audioData, err = opusEncoder.Encode(convertToInt16(toEncode))
-	case "flac":
-		if flacEncoder == nil {
+		usingSharedOpus = true
+	} else {
+		var audioData []byte
+		var err error
+		toEncode := convertChannels(samples, r.source.Channels(), streamChannels)
+		switch codec {
+		case "opus":
+			if resampler != nil {
+				resampled := make([]int32, resampler.OutputSamplesNeeded(len(toEncode)))
+				written := resampler.Resample(toEncode, resampled)
+				toEncode = resampled[:written]
+			}
+			audioData, err = opusEncoder.Encode(convertToInt16(toEncode))
+		case "flac":
+			if flacEncoder == nil {
+				return
+			}
+			audioData, err = flacEncoder.Encode(toEncode)
+		case "pcm":
+			audioData = encodePCM(toEncode)
+		default:
+			// A just-connected or moving client has not received stream/start yet.
 			return
 		}
-		audioData, err = flacEncoder.Encode(toEncode)
-	case "pcm":
-		audioData = encodePCM(toEncode)
-	default:
-		// A just-connected or moving client has not received stream/start yet.
-		return
-	}
-	if err != nil {
-		log.Printf("%s encode error for %s: %v", codec, c.Name(), err)
-		return
+		if err != nil {
+			log.Printf("%s encode error for %s: %v", codec, c.Name(), err)
+			return
+		}
+		chunk = CreateAudioChunk(playbackTime, audioData)
 	}
 
-	chunk := CreateAudioChunk(playbackTime, audioData)
 	chunkDurationUs := int64(ChunkDurationMs) * 1000
 	if tracker != nil {
 		tracker.PruneConsumed(currentTime)
@@ -358,11 +418,19 @@ func (r *groupRuntime) sendSamples(c *ServerClient, currentTime, playbackTime in
 		}
 	}
 	if err := c.SendBinary(chunk); err != nil {
+		if usingSharedOpus && backpressureByCh != nil {
+			backpressureByCh[streamChannels] = true
+		}
+		drops := c.recordSendDrop()
 		if debug {
-			log.Printf("Error sending group %s audio to %s: %v", r.group.ID(), c.Name(), err)
+			log.Printf("Error sending group %s audio to %s (%d consecutive drops): %v", r.group.ID(), c.Name(), drops, err)
+		}
+		if r.slowClientMaxDrops > 0 && drops >= r.slowClientMaxDrops {
+			c.evictSlowClient(fmt.Sprintf("outbound send buffer full for %d consecutive audio ticks", drops))
 		}
 		return
 	}
+	c.resetSendDrops()
 	if tracker != nil {
 		tracker.Register(playbackTime+chunkDurationUs, len(chunk), chunkDurationUs)
 	}
@@ -511,6 +579,9 @@ func (r *groupRuntime) Close() error {
 	}
 	r.closed = true
 	r.group.Close()
+	if r.sharedOpus != nil {
+		r.sharedOpus.Close()
+	}
 	sourceErr := r.source.Close()
 	if r.preloadSource != nil {
 		if err := r.preloadSource.Close(); sourceErr == nil {
