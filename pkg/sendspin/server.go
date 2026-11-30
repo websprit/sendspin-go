@@ -519,15 +519,23 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 // retry flag is true only when the client left with a "restart" goodbye,
 // signalling that a server-dialed client should be re-dialed; it is ignored
 // for client-initiated connections.
+// AudioStreamDSCPAF41 maps to DSCP AF41 (34 << 2 = 0x88 -> WMM AC_VI video/media queue),
+// forming a 3-tier Wi-Fi QoS ladder: UDP clock sync (AC_VO) > Audio TCP stream (AC_VI) > Best-effort (AC_BE).
+const AudioStreamDSCPAF41 = 0x88
+
 func (s *Server) handleConnection(conn *websocket.Conn) (retry bool) {
 	defer conn.Close()
 	conn.SetReadLimit(1 << 20) // 1MB
 	// Keep per-client TCP send buffer bounded (~16 KB, ~0.5s of 256 kbps Opus) so a
 	// stalled Wi-Fi speaker surfaces backpressure to WriteMessage/sendChan quickly
 	// instead of silently queueing hundreds of KB in the kernel socket buffer.
+	// Also mark the audio stream DSCP AF41 (WMM AC_VI) and enable TCP keepalive.
 	if tcpConn, ok := conn.NetConn().(*net.TCPConn); ok {
 		_ = tcpConn.SetNoDelay(true)
 		_ = tcpConn.SetWriteBuffer(16 * 1024)
+		_ = tcpConn.SetKeepAlive(true)
+		_ = tcpConn.SetKeepAlivePeriod(10 * time.Second)
+		_ = setTCPSocketTOS(tcpConn, AudioStreamDSCPAF41)
 	}
 
 	s.shutdownMu.RLock()

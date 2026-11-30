@@ -8,3 +8,7 @@ import "net"
 func setUDPSocketTOS(_ *net.UDPConn, _ int) error {
 	return nil
 }
+
+func setTCPSocketTOS(_ *net.TCPConn, _ int) error {
+	return nil
+}
