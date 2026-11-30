@@ -438,7 +438,7 @@ func TestGroupRuntimeFansOneReadToMembersWithSameTimestamp(t *testing.T) {
 		}
 	}
 
-	if got, want := binary.BigEndian.Uint64(chunks[0][1:9]), uint64(123456+BufferAheadMs*1000); got != want {
+	if got, want := binary.BigEndian.Uint64(chunks[0][1:9]), uint64(123456+DefaultAdaptivePlayAheadMs*1000); got != want {
 		t.Fatalf("timestamp = %d, want %d", got, want)
 	}
 	if string(chunks[0]) != string(chunks[1]) {
@@ -750,8 +750,11 @@ func TestComputePlayAheadMsUsesClientCapacityBounds(t *testing.T) {
 	large := newRuntimeTestClient("large")
 	large.capabilities.BufferCapacity = 2_000_000
 	large.codec = "pcm"
-	if got, want := computePlayAheadMs([]*ServerClient{large}, 48000, 2), MaxDynamicPlayAheadMs; got != want {
-		t.Fatalf("large capacity play-ahead = %d, want %d", got, want)
+	if got, want := computeCapacityPlayAheadMs([]*ServerClient{large}, 48000, 2), MaxDynamicPlayAheadMs; got != want {
+		t.Fatalf("large capacity upper bound = %d, want %d", got, want)
+	}
+	if got, want := computePlayAheadMs([]*ServerClient{large}, 48000, 2), DefaultAdaptivePlayAheadMs; got != want {
+		t.Fatalf("large capacity cold-start play-ahead = %d, want %d", got, want)
 	}
 
 	small := newRuntimeTestClient("small")

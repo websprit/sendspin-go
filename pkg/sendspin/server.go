@@ -522,12 +522,12 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleConnection(conn *websocket.Conn) (retry bool) {
 	defer conn.Close()
 	conn.SetReadLimit(1 << 20) // 1MB
-	// Keep per-client TCP send buffer bounded (~32 KB, ~1s of 256 kbps Opus) so a
-	// stalled Wi-Fi speaker surfaces backpressure to sendChan within seconds instead
-	// of silently queueing hundreds of KB in the kernel socket buffer.
+	// Keep per-client TCP send buffer bounded (~16 KB, ~0.5s of 256 kbps Opus) so a
+	// stalled Wi-Fi speaker surfaces backpressure to WriteMessage/sendChan quickly
+	// instead of silently queueing hundreds of KB in the kernel socket buffer.
 	if tcpConn, ok := conn.NetConn().(*net.TCPConn); ok {
 		_ = tcpConn.SetNoDelay(true)
-		_ = tcpConn.SetWriteBuffer(32 * 1024)
+		_ = tcpConn.SetWriteBuffer(16 * 1024)
 	}
 
 	s.shutdownMu.RLock()
@@ -590,6 +590,7 @@ func (s *Server) handleConnection(conn *websocket.Conn) (retry bool) {
 		state:             "synchronized",
 		volume:            100,
 		muted:             false,
+		netMonitor:        newClientNetworkMonitor(),
 		sendChan:          make(chan interface{}, 100),
 		done:              make(chan struct{}),
 	}
@@ -683,8 +684,12 @@ func (s *Server) clientWriter(c *ServerClient) {
 		case msg := <-c.sendChan:
 			switch v := msg.(type) {
 			case []byte:
-				c.conn.SetWriteDeadline(time.Now().Add(writeDeadline))
-				if err := c.conn.WriteMessage(websocket.BinaryMessage, v); err != nil {
+				writeStart := time.Now()
+				c.beginBinaryWrite(writeStart)
+				c.conn.SetWriteDeadline(writeStart.Add(writeDeadline))
+				err := c.conn.WriteMessage(websocket.BinaryMessage, v)
+				c.endBinaryWrite(writeStart)
+				if err != nil {
 					c.evictSlowClient(fmt.Sprintf("websocket binary write failed: %v", err))
 					return
 				}

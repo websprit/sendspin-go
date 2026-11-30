@@ -34,9 +34,11 @@ type groupRuntime struct {
 	sharedOpus               *sharedOpusPool
 	slowClientMaxDrops       int
 	timelineActive           bool
+	timelineHasPlayers       bool
 	timelineAnchorUs         int64
 	timelineFrames           int64
 	timelineSampleRate       int
+	activePlayAheadMs        int
 }
 
 func newGroupRuntime(id, name string, sourceSpec SourceSpec, source AudioSource, clockMicros func() int64, controllerConfig *ControllerConfig) *groupRuntime {
@@ -86,26 +88,41 @@ func (r *groupRuntime) streamAt(currentTime int64, debug bool) bool {
 	defer r.mu.Unlock()
 	if r.closed || r.group.PlaybackState() != "playing" {
 		r.timelineActive = false
+		r.timelineHasPlayers = false
 		return false
 	}
 
 	clients := r.group.Clients()
 	availablePlayers := make([]*ServerClient, 0, len(clients))
+	hasReadyPlayer := false
 	for _, client := range clients {
 		if client.HasRole("player") && client.Available() {
 			availablePlayers = append(availablePlayers, client)
+			if client.Codec() != "" {
+				hasReadyPlayer = true
+			}
 		}
 	}
-	playAheadMs := computePlayAheadMs(availablePlayers, r.source.SampleRate(), r.source.Channels())
-	targetPlaybackTime := currentTime + int64(playAheadMs)*1000
 	sampleRate := r.source.SampleRate()
 	const maxTimelineSkewUs = 150_000 // Re-anchor only after large jumps (pause/seek/sleep), never on OS timer jitter.
-	if !r.timelineActive || r.timelineSampleRate != sampleRate || sampleRate <= 0 {
+	if !r.timelineActive || r.timelineSampleRate != sampleRate || sampleRate <= 0 || r.activePlayAheadMs <= 0 || (!r.timelineHasPlayers && hasReadyPlayer) {
+		// Re-evaluate network-adaptive P99 play-ahead ONLY at stream/track boundaries
+		// (or when the first negotiated player joins an idle group) so mid-track
+		// playback never disturbs multi-room +/-0.5ms phase lock.
+		r.activePlayAheadMs = computePlayAheadMs(availablePlayers, sampleRate, r.source.Channels())
 		r.timelineActive = true
-		r.timelineAnchorUs = targetPlaybackTime
+		r.timelineHasPlayers = hasReadyPlayer
+		r.timelineAnchorUs = currentTime + int64(r.activePlayAheadMs)*1000
 		r.timelineFrames = 0
 		r.timelineSampleRate = sampleRate
+	} else if len(availablePlayers) > 0 {
+		// Safety guard: if a smaller-buffer speaker joins mid-stream, never exceed its RAM capacity.
+		if capLimit := computeCapacityPlayAheadMs(availablePlayers, sampleRate, r.source.Channels()); capLimit < r.activePlayAheadMs {
+			r.activePlayAheadMs = capLimit
+		}
 	}
+	playAheadMs := r.activePlayAheadMs
+	targetPlaybackTime := currentTime + int64(playAheadMs)*1000
 	playbackTime := targetPlaybackTime
 	if sampleRate > 0 {
 		idealPlaybackTime := r.timelineAnchorUs + (r.timelineFrames*1_000_000)/int64(sampleRate)
@@ -200,10 +217,10 @@ func (r *groupRuntime) streamAt(currentTime int64, debug bool) bool {
 	}
 
 	var sharedOpusChunks map[int][]byte
-	var backpressureByCh map[int]bool
+	var congestionByCh map[int]congestionLevel
 	if len(sharedOpusCounts) > 0 && r.sharedOpus != nil {
 		sharedOpusChunks = make(map[int][]byte, len(sharedOpusCounts))
-		backpressureByCh = make(map[int]bool, len(sharedOpusCounts))
+		congestionByCh = make(map[int]congestionLevel, len(sharedOpusCounts))
 		for ch, count := range sharedOpusCounts {
 			chunk, err := r.sharedOpus.encodeChunk(r.source.SampleRate(), r.source.Channels(), ch, count, samples, playbackTime)
 			if err != nil {
@@ -219,12 +236,12 @@ func (r *groupRuntime) streamAt(currentTime int64, debug bool) bool {
 			continue
 		}
 		r.sendArtworkColorAndVisualizer(c, currentTime, playbackTime, samples)
-		r.sendSamples(c, currentTime, playbackTime, samples, sharedOpusChunks, backpressureByCh, debug)
+		r.sendSamples(c, currentTime, playbackTime, samples, sharedOpusChunks, congestionByCh, debug)
 	}
 
 	if r.sharedOpus != nil {
 		for ch := range sharedOpusCounts {
-			r.sharedOpus.observeBackpressure(ch, backpressureByCh[ch])
+			r.sharedOpus.observeNetworkState(ch, congestionByCh[ch])
 		}
 	}
 	return false
@@ -324,7 +341,11 @@ func (r *groupRuntime) metadata() (string, string, string) {
 	return r.source.Metadata()
 }
 
-func computePlayAheadMs(clients []*ServerClient, sampleRate, channels int) int {
+const minNetSamplesForAdaptivePlayAhead = 10
+
+// computeCapacityPlayAheadMs returns the maximum play-ahead (ms) safely supported by
+// the smallest advertised player RAM buffer in the group, capped at MaxDynamicPlayAheadMs.
+func computeCapacityPlayAheadMs(clients []*ServerClient, sampleRate, channels int) int {
 	if len(clients) == 0 {
 		return BufferAheadMs
 	}
@@ -370,6 +391,88 @@ func computePlayAheadMs(clients []*ServerClient, sampleRate, channels int) int {
 	return minLead
 }
 
+// computePlayAheadMs selects the group's play-ahead lead time (ms) at stream/track
+// boundaries: tight (~300-400ms) on clean LAN/5GHz links for snappy play/seek control,
+// expanding smoothly up to MaxDynamicPlayAheadMs (1000ms) based on the worst group
+// member's P99 delivery delay, while always honoring client RAM capacity bounds.
+func computePlayAheadMs(clients []*ServerClient, sampleRate, channels int) int {
+	if len(clients) == 0 {
+		return BufferAheadMs
+	}
+	capLimit := computeCapacityPlayAheadMs(clients, sampleRate, channels)
+	hasOnlinePlayer := false
+	hasNetSamples := false
+	worstP99Ms := 0
+	for _, c := range clients {
+		if c == nil || !c.HasRole("player") {
+			continue
+		}
+		c.mu.RLock()
+		hasCodec := c.codec != ""
+		c.mu.RUnlock()
+		if !hasCodec {
+			continue
+		}
+		hasOnlinePlayer = true
+		stats := c.NetworkStats()
+		if stats.SampleCount >= minNetSamplesForAdaptivePlayAhead {
+			hasNetSamples = true
+			if stats.DeliveryDelayP99MS > worstP99Ms {
+				worstP99Ms = stats.DeliveryDelayP99MS
+			}
+		}
+	}
+	if !hasOnlinePlayer {
+		return BufferAheadMs
+	}
+	desired := DefaultAdaptivePlayAheadMs
+	if hasNetSamples {
+		desired = MinAdaptivePlayAheadMs + 3*worstP99Ms
+		if desired < MinAdaptivePlayAheadMs {
+			desired = MinAdaptivePlayAheadMs
+		}
+		if desired > MaxDynamicPlayAheadMs {
+			desired = MaxDynamicPlayAheadMs
+		}
+	}
+	if desired > capLimit {
+		return capLimit
+	}
+	if desired < ChunkDurationMs {
+		return ChunkDurationMs
+	}
+	return desired
+}
+
+func classifyClientCongestion(c *ServerClient, dropped bool) congestionLevel {
+	if dropped {
+		return congestionSevere
+	}
+	fillPermille := c.SendQueueFillPermille()
+	writeUs := c.observedWriteLatencyUs()
+	if fillPermille >= SendQueueSeverePermille || writeUs >= WriteLatencySevereUs {
+		return congestionSevere
+	}
+	if fillPermille >= SendQueueModeratePermille || writeUs >= WriteLatencyModerateUs || c.hasActiveSyncError() {
+		return congestionModerate
+	}
+	if fillPermille >= SendQueueCleanPermille || writeUs >= WriteLatencyCleanUs {
+		return congestionHold
+	}
+	return congestionNone
+}
+
+func (r *groupRuntime) telemetrySnapshot() (opusBitrateBPS int, playAheadMS int, congestion string) {
+	r.mu.Lock()
+	playAheadMS = r.activePlayAheadMs
+	pool := r.sharedOpus
+	r.mu.Unlock()
+	if pool != nil {
+		opusBitrateBPS, congestion = pool.telemetrySnapshot()
+	}
+	return opusBitrateBPS, playAheadMS, congestion
+}
+
 func worstCaseCodecByteRate(codec string, sampleRate, channels int) int {
 	switch codec {
 	case "opus":
@@ -381,7 +484,7 @@ func worstCaseCodecByteRate(codec string, sampleRate, channels int) int {
 	}
 }
 
-func (r *groupRuntime) sendSamples(c *ServerClient, currentTime, playbackTime int64, samples []int32, sharedOpusChunks map[int][]byte, backpressureByCh map[int]bool, debug bool) {
+func (r *groupRuntime) sendSamples(c *ServerClient, currentTime, playbackTime int64, samples []int32, sharedOpusChunks map[int][]byte, congestionByCh map[int]congestionLevel, debug bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if c.groupID != r.group.ID() {
@@ -446,8 +549,8 @@ func (r *groupRuntime) sendSamples(c *ServerClient, currentTime, playbackTime in
 		}
 	}
 	if err := c.SendBinary(chunk); err != nil {
-		if usingSharedOpus && backpressureByCh != nil {
-			backpressureByCh[streamChannels] = true
+		if usingSharedOpus && congestionByCh != nil {
+			congestionByCh[streamChannels] = congestionSevere
 		}
 		drops := c.recordSendDrop()
 		if debug {
@@ -459,6 +562,11 @@ func (r *groupRuntime) sendSamples(c *ServerClient, currentTime, playbackTime in
 		return
 	}
 	c.resetSendDrops()
+	if usingSharedOpus && congestionByCh != nil {
+		if level := classifyClientCongestion(c, false); level > congestionByCh[streamChannels] {
+			congestionByCh[streamChannels] = level
+		}
+	}
 	if tracker != nil {
 		tracker.Register(playbackTime+chunkDurationUs, len(chunk), chunkDurationUs)
 	}
@@ -496,6 +604,7 @@ func (r *groupRuntime) setPlaybackState(state string) {
 	}
 
 	r.timelineActive = false
+	r.timelineHasPlayers = false
 	r.timelineFrames = 0
 
 	if state != "playing" {

@@ -203,9 +203,10 @@ func TestSharedOpusFanout_AdaptiveBitrateAndSlowClientEviction(t *testing.T) {
 	rt.sharedOpus.recoveryTicks = 3
 	rt.slowClientMaxDrops = 3
 
-	// Start with 2 speakers (stereo pair -> 256 kbps).
-	c1 := newTestOpusClient("spk-1", "g-adapt", 64)
-	c2 := newTestOpusClient("spk-2", "g-adapt", 64)
+	// Start with 2 speakers (stereo pair -> 256 kbps). Give healthy test channels enough
+	// headroom so accumulated test chunks stay below the 15% clean-queue watermark.
+	c1 := newTestOpusClient("spk-1", "g-adapt", 128)
+	c2 := newTestOpusClient("spk-2", "g-adapt", 128)
 	rt.group.addClient(c1)
 	rt.group.addClient(c2)
 	waitClientCodec(t, c1, "opus")
@@ -254,20 +255,27 @@ func TestSharedOpusFanout_AdaptiveBitrateAndSlowClientEviction(t *testing.T) {
 		t.Fatal("slow.Evicted() = false, want true")
 	}
 
-	// Remove evicted client from group and run recoveryTicks clean ticks.
+	// Remove evicted client from group and run clean recovery ticks:
+	// stepped hysteresis climbs smoothly 128k -> 192k -> 256k across two recovery intervals.
 	rt.group.removeClient(slow)
-	for i := 0; i < 4; i++ {
+	for i := 0; i < 3; i++ {
 		rt.streamAt(int64(180_000+i*20_000), false)
 	}
-	// Back to 2 healthy speakers with no backpressure -> recovered to 256 kbps.
+	if got := fakeEnc.Bitrate(); got != OpusBitrateStereoMultiroom {
+		t.Fatalf("first-step recovered 2-speaker bitrate = %d, want %d", got, OpusBitrateStereoMultiroom)
+	}
+	for i := 3; i < 6; i++ {
+		rt.streamAt(int64(180_000+i*20_000), false)
+	}
+	// Back to 2 healthy speakers with sustained clean link -> fully recovered to 256 kbps.
 	if got := fakeEnc.Bitrate(); got != OpusBitrateStereoPair {
-		t.Fatalf("recovered 2-speaker bitrate = %d, want %d", got, OpusBitrateStereoPair)
+		t.Fatalf("fully recovered 2-speaker bitrate = %d, want %d", got, OpusBitrateStereoPair)
 	}
 
-	// Verify healthy speakers received every single tick (1 + 3 + 4 = 8 chunks).
+	// Verify healthy speakers received every single tick (1 + 3 + 6 = 10 chunks).
 	for _, healthy := range []*ServerClient{c1, c2} {
-		if got := len(healthy.sendChan); got != 8 {
-			t.Fatalf("healthy client %s received %d chunks, want 8", healthy.ID(), got)
+		if got := len(healthy.sendChan); got != 10 {
+			t.Fatalf("healthy client %s received %d chunks, want 10", healthy.ID(), got)
 		}
 	}
 }

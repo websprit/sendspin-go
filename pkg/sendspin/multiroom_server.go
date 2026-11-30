@@ -225,16 +225,32 @@ func (m *serverMultiroomCoordinator) Snapshot(ctx context.Context) (MultiroomSna
 		return MultiroomSnapshot{}, err
 	}
 	m.server.runtimesMu.RLock()
-	defer m.server.runtimesMu.RUnlock()
 	for id, runtime := range m.server.runtimes {
-		positionMS, ok := runtime.positionMS()
-		if !ok {
+		group, exists := snapshot.Groups[id]
+		if !exists {
 			continue
 		}
-		group := snapshot.Groups[id]
-		group.PositionMS = positionMS
+		if positionMS, ok := runtime.positionMS(); ok {
+			group.PositionMS = positionMS
+		}
+		group.OpusBitrateBPS, group.PlayAheadMS, group.CongestionState = runtime.telemetrySnapshot()
 		snapshot.Groups[id] = group
 	}
+	m.server.runtimesMu.RUnlock()
+
+	m.server.clientsMu.RLock()
+	for id, client := range m.server.clients {
+		speaker, exists := snapshot.Speakers[id]
+		if !exists || client == nil {
+			continue
+		}
+		stats := client.NetworkStats()
+		speaker.SendQueueFillPct = stats.SendQueueFillPct
+		speaker.WriteLatencyP99MS = stats.WriteLatencyP99MS
+		speaker.DeliveryDelayP99MS = stats.DeliveryDelayP99MS
+		snapshot.Speakers[id] = speaker
+	}
+	m.server.clientsMu.RUnlock()
 	return snapshot, nil
 }
 
@@ -786,6 +802,7 @@ func (m *serverMultiroomCoordinator) reconcile(snapshot MultiroomSnapshot, prepa
 			members := runtime.group.Clients()
 			replacement := newGroupRuntime(id, spec.Name, spec.Source, prepared, m.server.getClockMicros, m.server.controllerConfig(id, spec.Playlist))
 			replacement.slowClientMaxDrops = m.server.slowClientMaxDrops()
+			replacement.sharedOpus.inheritStateFrom(runtime.sharedOpus)
 			if spec.PlaybackState != "" {
 				replacement.group.SetPlaybackState(spec.PlaybackState)
 			}

@@ -22,22 +22,50 @@ const (
 	ChunkDurationMs = 20
 
 	// BufferAheadMs is how far ahead of playback the server sends audio.
-	// Used as the dynamic play-ahead default when client capacity does not
-	// require a smaller/larger group lead.
+	// Used as the play-ahead default when no online players are attached.
 	BufferAheadMs = 500
 
-	// MaxDynamicPlayAheadMs caps group lead for large client buffers.
+	// MinAdaptivePlayAheadMs is the tight play-ahead floor on clean LAN/5 GHz links
+	// (~0.3s play/track-switch responsiveness).
+	MinAdaptivePlayAheadMs = 300
+
+	// DefaultAdaptivePlayAheadMs is the initial play-ahead used before a group's
+	// speakers accumulate enough outbound latency samples for P99 sizing.
+	DefaultAdaptivePlayAheadMs = 400
+
+	// MaxDynamicPlayAheadMs caps group lead for large client buffers and poor Wi-Fi.
 	MaxDynamicPlayAheadMs = 1000
 
 	// Adaptive Opus bitrate tiers (bits per second) for stereo shared fan-out.
 	// Mono streams use half of these targets.
-	OpusBitrateStereoPair      = 256000
-	OpusBitrateStereoMultiroom = 192000
-	OpusBitrateStereoFallback  = 128000
+	OpusBitrateStereoPair        = 256000
+	OpusBitrateStereoMultiroom   = 192000
+	OpusBitrateStereoFallback    = 128000
+	OpusBitrateStereoConstrained = 96000
+	OpusBitrateStereoEmergency   = 64000
+
+	// OpusBitrateModerateTriggerTicks is consecutive moderate-congestion ticks
+	// (300ms at 50 ticks/s) before proactively stepping down one bitrate tier.
+	OpusBitrateModerateTriggerTicks = 15
+
+	// OpusBitrateDownshiftCooldownTicks spaces consecutive step-downs (1.0s at 50 ticks/s)
+	// so the TCP queue has time to drain after each bitrate reduction.
+	OpusBitrateDownshiftCooldownTicks = 50
 
 	// OpusBitrateRecoveryTicks is the number of consecutive clean 20ms ticks
-	// required before stepping Opus bitrate back up after backpressure (10s).
+	// required before stepping Opus bitrate back up one tier after congestion (10s).
 	OpusBitrateRecoveryTicks = 500
+
+	// Proactive sendChan watermark thresholds (in permille of cap, 0..1000).
+	// Hysteresis deadband [150..300) prevents ping-ponging on boundary jitter.
+	SendQueueCleanPermille    = 150
+	SendQueueModeratePermille = 300
+	SendQueueSeverePermille   = 700
+
+	// Proactive WebSocket binary write latency thresholds (microseconds).
+	WriteLatencyCleanUs    = 40_000  // 40 ms
+	WriteLatencyModerateUs = 80_000  // 80 ms
+	WriteLatencySevereUs   = 250_000 // 250 ms
 
 	// DefaultSlowClientMaxConsecutiveDrops is the default number of consecutive
 	// outbound send-buffer-full audio frame drops (~3s at 50 ticks/s) before a

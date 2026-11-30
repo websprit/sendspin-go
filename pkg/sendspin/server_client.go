@@ -50,6 +50,9 @@ type ServerClient struct {
 	flacEncoder          *encode.FLACEncoder
 	resampler            *audio.Resampler // non-nil only when source rate != 48kHz
 	bufferTracker        *BufferTracker
+	netMonitor           *clientNetworkMonitor
+	writeStartNano       atomic.Int64
+	syncErrorUntilNano   atomic.Int64
 	consecutiveSendDrops atomic.Int32
 	evictOnce            sync.Once
 	evicted              atomic.Bool
@@ -215,6 +218,96 @@ func (c *ServerClient) Evicted() bool {
 	return c.evicted.Load()
 }
 
+// SendQueueFillPermille returns the current sendChan utilization in permille (0..1000).
+func (c *ServerClient) SendQueueFillPermille() int {
+	if c == nil || c.sendChan == nil {
+		return 0
+	}
+	capacity := cap(c.sendChan)
+	if capacity <= 0 {
+		return 0
+	}
+	fill := (len(c.sendChan) * 1000) / capacity
+	if fill > 1000 {
+		return 1000
+	}
+	return fill
+}
+
+// beginBinaryWrite marks the start of a blocking WebSocket binary write so the
+// streaming loop can observe in-flight TCP stalls before WriteMessage returns.
+func (c *ServerClient) beginBinaryWrite(now time.Time) {
+	c.writeStartNano.Store(now.UnixNano())
+}
+
+// endBinaryWrite clears the in-flight marker and records the completed write sample.
+func (c *ServerClient) endBinaryWrite(start time.Time) {
+	c.writeStartNano.Store(0)
+	if c.netMonitor == nil {
+		return
+	}
+	now := time.Now()
+	c.netMonitor.RecordWrite(now, now.Sub(start), len(c.sendChan))
+}
+
+// observedWriteLatencyUs returns the larger of the last completed binary write
+// duration and any currently in-flight blocked write duration (microseconds).
+func (c *ServerClient) observedWriteLatencyUs() int64 {
+	var best int64
+	if c.netMonitor != nil {
+		best = c.netMonitor.LastWriteLatencyUs()
+	}
+	if startNano := c.writeStartNano.Load(); startNano > 0 {
+		inFlightUs := (time.Now().UnixNano() - startNano) / 1000
+		if inFlightUs > best {
+			best = inFlightUs
+		}
+	}
+	return best
+}
+
+// RecordSyncError registers a player-reported sync loss ("error" state) as a
+// congestion signal and records a latency penalty for track-boundary play-ahead sizing.
+func (c *ServerClient) RecordSyncError() {
+	if c == nil {
+		return
+	}
+	now := time.Now()
+	c.syncErrorUntilNano.Store(now.Add(2 * time.Second).UnixNano())
+	if c.netMonitor != nil {
+		c.netMonitor.RecordSyncError(now, 180*time.Millisecond)
+	}
+}
+
+// ClearSyncError clears the active congestion flag once the player reports synchronized.
+func (c *ServerClient) ClearSyncError() {
+	if c == nil {
+		return
+	}
+	c.syncErrorUntilNano.Store(0)
+}
+
+func (c *ServerClient) hasActiveSyncError() bool {
+	if c == nil {
+		return false
+	}
+	until := c.syncErrorUntilNano.Load()
+	return until > 0 && time.Now().UnixNano() < until
+}
+
+// NetworkStats returns point-in-time outbound link health metrics for this client.
+func (c *ServerClient) NetworkStats() ClientNetworkStats {
+	if c == nil {
+		return ClientNetworkStats{}
+	}
+	var qLen, qCap int
+	if c.sendChan != nil {
+		qLen = len(c.sendChan)
+		qCap = cap(c.sendChan)
+	}
+	return c.netMonitor.Snapshot(time.Now(), qLen, qCap)
+}
+
 // evictSlowClient non-blockingly disconnects a stalled client whose outbound
 // send queue stayed full past the configured drop budget.
 func (c *ServerClient) evictSlowClient(reason string) {
@@ -321,6 +414,7 @@ func NewServerClientFromConn(conn *websocket.Conn, id, name string, roles []stri
 		capabilities: capabilities,
 		state:        "synchronized",
 		volume:       100,
+		netMonitor:   newClientNetworkMonitor(),
 		sendChan:     make(chan interface{}, 100),
 		done:         make(chan struct{}),
 	}
@@ -343,8 +437,12 @@ func (c *ServerClient) runWriter() {
 		case msg := <-c.sendChan:
 			switch v := msg.(type) {
 			case []byte:
-				c.conn.SetWriteDeadline(time.Now().Add(writeDeadline))
-				if err := c.conn.WriteMessage(websocket.BinaryMessage, v); err != nil {
+				writeStart := time.Now()
+				c.beginBinaryWrite(writeStart)
+				c.conn.SetWriteDeadline(writeStart.Add(writeDeadline))
+				err := c.conn.WriteMessage(websocket.BinaryMessage, v)
+				c.endBinaryWrite(writeStart)
+				if err != nil {
 					return
 				}
 			default:

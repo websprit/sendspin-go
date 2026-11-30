@@ -81,6 +81,7 @@ func (s *Server) handleClientState(c *ServerClient, payload interface{}) {
 
 	if stateMsg.Player != nil {
 		c.mu.Lock()
+		prevState := c.state
 		c.state = stateMsg.Player.State
 		c.volume = stateMsg.Player.Volume
 		c.muted = stateMsg.Player.Muted
@@ -91,6 +92,12 @@ func (s *Server) handleClientState(c *ServerClient, payload interface{}) {
 			c.supportedCommands = append(c.supportedCommands[:0], stateMsg.Player.SupportedCommands...)
 		}
 		c.mu.Unlock()
+
+		if stateMsg.Player.State == "error" && prevState != "error" {
+			c.RecordSyncError()
+		} else if stateMsg.Player.State == "synchronized" {
+			c.ClearSyncError()
+		}
 
 		if s.config.Debug {
 			log.Printf("Client %s state: %s (vol: %d, muted: %v)", c.name, stateMsg.Player.State, stateMsg.Player.Volume, stateMsg.Player.Muted)

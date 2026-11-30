@@ -148,19 +148,25 @@ type MultiroomSpeakerSnapshot struct {
 	ChannelRole         string   `json:"channel_role,omitempty"`
 	BufferCapacityBytes int      `json:"buffer_capacity_bytes,omitempty"`
 	SupportedCommands   []string `json:"supported_commands,omitempty"`
+	SendQueueFillPct    int      `json:"send_queue_fill_pct,omitempty"`
+	WriteLatencyP99MS   int      `json:"write_latency_p99_ms,omitempty"`
+	DeliveryDelayP99MS  int      `json:"delivery_delay_p99_ms,omitempty"`
 }
 
 type MultiroomGroupSnapshot struct {
-	ID            string        `json:"id"`
-	Name          string        `json:"name"`
-	Source        SourceSpec    `json:"source,omitempty"`
-	Playlist      *PlaylistSpec `json:"playlist,omitempty"`
-	PlaybackState string        `json:"playback_state"`
-	Volume        int           `json:"volume"`
-	Muted         bool          `json:"muted"`
-	PositionMS    int64         `json:"position_ms"`
-	Members       []string      `json:"members"`
-	DSP           DSPSpec       `json:"dsp"`
+	ID              string        `json:"id"`
+	Name            string        `json:"name"`
+	Source          SourceSpec    `json:"source,omitempty"`
+	Playlist        *PlaylistSpec `json:"playlist,omitempty"`
+	PlaybackState   string        `json:"playback_state"`
+	Volume          int           `json:"volume"`
+	Muted           bool          `json:"muted"`
+	PositionMS      int64         `json:"position_ms"`
+	Members         []string      `json:"members"`
+	DSP             DSPSpec       `json:"dsp"`
+	OpusBitrateBPS  int           `json:"opus_bitrate_bps,omitempty"`
+	PlayAheadMS     int           `json:"play_ahead_ms,omitempty"`
+	CongestionState string        `json:"congestion_state,omitempty"`
 }
 
 type MultiroomSnapshot struct {
