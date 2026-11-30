@@ -4,9 +4,13 @@ package sendspin
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
+	"fmt"
 	"testing"
+	"time"
 
 	"github.com/Sendspin/sendspin-go/pkg/protocol"
+	"github.com/gorilla/websocket"
 )
 
 func readBinaryChunkTimestamp(t *testing.T, client *ServerClient) int64 {
@@ -217,5 +221,117 @@ func TestServerMultiroomPauseSeekResumeDoesNotEmitPrematureStreamStart(t *testin
 	}
 	if !foundStart {
 		t.Fatalf("play after paused seek did not send stream/start; got %v", playMsgs)
+	}
+}
+
+func TestServerStopSendsStreamEndAndExitsPromptlyWithActiveClient(t *testing.T) {
+	srv, err := NewServer(ServerConfig{
+		BindIP:     "127.0.0.1",
+		Port:       0,
+		Name:       "shutdown-test",
+		Source:     NewTestTone(48000, 2),
+		EnableMDNS: false,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	startDone := make(chan error, 1)
+	go func() {
+		startDone <- srv.Start()
+	}()
+
+	// Wait until TCP listener is bound.
+	var port int
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if addr := srv.boundAddr.Load(); addr != nil && addr.Port > 0 {
+			port = addr.Port
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if port == 0 {
+		t.Fatal("server did not bind listener in time")
+	}
+
+	wsURL := fmt.Sprintf("ws://127.0.0.1:%d/sendspin", port)
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial %s: %v", wsURL, err)
+	}
+	defer conn.Close()
+
+	hello := protocol.Message{
+		Type: "client/hello",
+		Payload: protocol.ClientHello{
+			ClientID:       "shutdown-spk-1",
+			Name:           "Shutdown Speaker",
+			Version:        ProtocolVersion,
+			SupportedRoles: []string{"player@v1"},
+			PlayerV1Support: &protocol.PlayerV1Support{
+				SupportedFormats: []protocol.AudioFormat{
+					{Codec: "pcm", Channels: 2, SampleRate: 48000, BitDepth: 24},
+				},
+				BufferCapacity:    1048576,
+				SupportedCommands: []string{"volume", "mute"},
+			},
+		},
+	}
+	if err := conn.WriteJSON(hello); err != nil {
+		t.Fatalf("send client/hello: %v", err)
+	}
+
+	// Read until stream/start arrives so the player stream is active.
+	sawStart := false
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	for !sawStart {
+		mt, data, readErr := conn.ReadMessage()
+		if readErr != nil {
+			t.Fatalf("read waiting for stream/start: %v", readErr)
+		}
+		if mt != websocket.TextMessage {
+			continue
+		}
+		var msg protocol.Message
+		if json.Unmarshal(data, &msg) == nil && msg.Type == "stream/start" {
+			sawStart = true
+		}
+	}
+
+	// Trigger graceful shutdown and verify both prompt server exit and stream/end delivery.
+	stopAt := time.Now()
+	srv.Stop()
+
+	sawEnd := false
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	for {
+		mt, data, readErr := conn.ReadMessage()
+		if readErr != nil {
+			break
+		}
+		if mt != websocket.TextMessage {
+			continue
+		}
+		var msg protocol.Message
+		if json.Unmarshal(data, &msg) == nil && msg.Type == "stream/end" {
+			sawEnd = true
+		}
+	}
+
+	select {
+	case srvErr := <-startDone:
+		if srvErr != nil {
+			t.Fatalf("server returned error on stop: %v", srvErr)
+		}
+		if elapsed := time.Since(stopAt); elapsed > 1500*time.Millisecond {
+			t.Fatalf("server shutdown took %v (>1.5s); hijacked client likely hung shutdown", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("server.Start() hung after Stop() with active WebSocket client")
+	}
+
+	if !sawEnd {
+		t.Fatal("active player did not receive stream/end before server shutdown closed socket")
 	}
 }

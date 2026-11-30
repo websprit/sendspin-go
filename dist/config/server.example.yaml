@@ -20,11 +20,28 @@
 # name: "Living Room Server"
 
 # ---------------------------------------------------------------------------
-# Network
+# Network & High-Precision Sync
 # ---------------------------------------------------------------------------
 
-# WebSocket server port.
+# Optional local IP address to bind TCP/UDP listeners (empty binds all interfaces).
+# bind_ip: ""
+
+# WebSocket & Control API server port.
 # port: 8927
+
+# Enable dedicated 40-byte UDP 4-timestamp clock sync and fast heartbeat
+# (DSCP EF 0xB8 -> WMM AC_VO) to bypass TCP head-of-line blocking on Wi-Fi.
+# udp_sync: true
+
+# Dedicated UDP sync port (>0 implicitly enables udp_sync; 0 picks an ephemeral port).
+# udp_sync_port: 8928
+
+# UDP heartbeat silence timeout (ms) before fast eviction of stalled Wi-Fi speakers.
+# udp_heartbeat_timeout_ms: 3000
+
+# Consecutive outbound send-buffer-full audio ticks before evicting a slow client
+# (30 ticks x 20ms = 600ms; <0 disables eviction).
+# slow_client_max_drops: 30
 
 # Disable mDNS advertisement. Clients must then connect manually.
 # no_mdns: false

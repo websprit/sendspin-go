@@ -1,0 +1,31 @@
+# Production template for UGREEN NAS + RK3308 Wi-Fi multi-room speaker cluster
+# Install to: /etc/sendspin/server.yaml
+# Validate:   sendspin-server --config /etc/sendspin/server.yaml
+
+name: "UGREEN NAS Sendspin Server"
+
+# Network & out-of-band 40-byte UDP 4-timestamp clock sync (DSCP EF / WMM AC_VO)
+bind_ip: ""
+port: 8927
+udp_sync: true
+udp_sync_port: 8928
+udp_heartbeat_timeout_ms: 3000
+slow_client_max_drops: 30
+no_mdns: false
+discover_clients: false
+
+# Headless systemd/journald mode
+daemon: true
+no_tui: true
+debug: false
+
+# Control API authentication: replace with `openssl rand -hex 32` before exposing on LAN
+control_token: "CHANGE_ME_GENERATE_32_BYTE_HEX_TOKEN"
+allow_insecure_control: false
+
+# Persistent state & local music library
+multiroom_state: "/var/lib/sendspin/multiroom.json"
+library_index: "/var/lib/sendspin/library-index.json"
+trusted_devices_path: "/var/lib/sendspin/trusted-devices.json"
+library_roots:
+  - "/srv/music"

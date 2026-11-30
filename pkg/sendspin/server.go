@@ -374,6 +374,32 @@ func (s *Server) Start() error {
 		s.udpSyncPort.Store(0)
 	}
 
+	// Notify active players with stream/end and close hijacked WebSocket
+	// connections before waiting on clientWriter goroutines. net/http's
+	// Server.Shutdown does not close hijacked connections, so without this
+	// speakers would drain into DAC underruns and Server.Start would block
+	// indefinitely on s.wg.Wait().
+	s.clientsMu.RLock()
+	activeClients := make([]*ServerClient, 0, len(s.clients))
+	for _, c := range s.clients {
+		activeClients = append(activeClients, c)
+	}
+	s.clientsMu.RUnlock()
+	if len(activeClients) > 0 {
+		for _, c := range activeClients {
+			if c.HasRole("player") && c.Codec() != "" {
+				_ = c.Send("stream/end", protocol.StreamEnd{Roles: []string{"player"}})
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+		for _, c := range activeClients {
+			c.Close()
+			if c.conn != nil {
+				_ = c.conn.Close()
+			}
+		}
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 

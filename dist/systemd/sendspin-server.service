@@ -15,7 +15,10 @@ EnvironmentFile=-/etc/default/sendspin-server
 ExecStart=
 ExecStart=/usr/local/bin/sendspin-server --daemon $SENDSPIN_SERVER_OPTS
 
-# Hardening
+# Hardening & state persistence
+StateDirectory=sendspin
+ReadWritePaths=/var/lib/sendspin
+LimitNOFILE=65536
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=read-only
