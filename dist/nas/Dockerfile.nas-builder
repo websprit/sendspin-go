@@ -1,0 +1,32 @@
+# Lightweight Debian 12 (bookworm) builder for UGREEN NAS (UGOS Pro) sendspin-server releases.
+# Supports both --platform linux/amd64 (DXP x86_64) and --platform linux/arm64 (DH arm64).
+# Includes static archives for libopus, libopusfile, and libogg so the resulting binary
+# has zero external codec shared-library dependencies on the NAS.
+FROM debian:bookworm-slim
+
+ARG TARGETARCH
+ARG GO_VERSION=1.24.1
+ARG GO_DL_BASE=https://go.dev/dl
+ARG APT_MIRROR=
+
+RUN if [ -n "${APT_MIRROR}" ]; then \
+        sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources; \
+    fi \
+    && apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        pkg-config \
+        libopus-dev \
+        libopusfile-dev \
+        libogg-dev \
+        file \
+        curl \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN set -eux; \
+    arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
+    curl -fsSL "${GO_DL_BASE}/go${GO_VERSION}.linux-${arch}.tar.gz" -o /tmp/go.tgz; \
+    tar -C /usr/local -xzf /tmp/go.tgz; \
+    rm -f /tmp/go.tgz
+
+ENV PATH="/usr/local/go/bin:${PATH}"
